@@ -38,7 +38,9 @@ Nothing else in ``backend/`` names a ``kiro_crew`` module
 
 from __future__ import annotations
 
+import codecs
 import importlib
+import json
 import logging
 import os
 import sys
@@ -104,6 +106,7 @@ HOST_FUNCTIONS: dict[str, tuple[str, ...]] = {
         "strip_extended_length_prefix",
     ),
     "kiro_crew.security": ("is_sensitive_path", "scan_exfiltration_urls"),
+    "kiro_crew.user_json": ("loads_user_json", "wide_bom_reason"),
     "kiro_crew.messaging.split": ("iter_fence_spans",),
     "kiro_crew.sel": ("sel",),
     "kiro_crew.hooks": ("safe_read_file_bytes_nolink",),
@@ -448,6 +451,45 @@ rename_noreplace: Callable[..., Any] = _resolve(
 )
 strip_extended_length_prefix: Callable[[str], str] = _resolve(
     "kiro_crew.platform_compat", "strip_extended_length_prefix", _plain_path
+)
+
+
+#: Wide byte-order marks a Windows editor leaves on a redirected file (PowerShell
+#: 5.1's ``>`` and ``Out-File`` default to UTF-16LE with a mark). Longest first: a
+#: UTF-32LE mark begins with the UTF-16LE one.
+_WIDE_BOMS = (
+    (codecs.BOM_UTF32_LE, "UTF-32"),
+    (codecs.BOM_UTF32_BE, "UTF-32"),
+    (codecs.BOM_UTF16_LE, "UTF-16"),
+    (codecs.BOM_UTF16_BE, "UTF-16"),
+)
+
+
+def _wide_bom_reason(raw: bytes) -> str | None:
+    """Stand-in for the host's: the repair reason for UTF-16/UTF-32 bytes, else ``None``."""
+    for bom, family in _WIDE_BOMS:
+        if raw.startswith(bom):
+            return f"it is saved as {family}; re-save it as UTF-8"
+    nul = [byte == 0 for byte in raw[:4]]
+    if nul in ([False, True, False, True], [True, False, True, False]):
+        return "it is saved as UTF-16; re-save it as UTF-8"
+    return None
+
+
+def _loads_user_json(text: str) -> Any:
+    """Stand-in for the host's: ``json.loads`` that drops one leading UTF-8 mark."""
+    return json.loads(text.removeprefix("\ufeff"))
+
+
+#: The hand-edited ``settings.json`` is read the way the host reads its own
+#: user-edited JSON: one leading UTF-8 byte-order mark is dropped, and a UTF-16 or
+#: UTF-32 file is named in words the user can act on. Both are pure, so the
+#: stand-ins carry the same behaviour on a gateway without them.
+loads_user_json: Callable[[str], Any] = _resolve(
+    "kiro_crew.user_json", "loads_user_json", _loads_user_json
+)
+wide_bom_reason: Callable[[bytes], str | None] = _resolve(
+    "kiro_crew.user_json", "wide_bom_reason", _wide_bom_reason
 )
 
 

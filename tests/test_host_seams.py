@@ -253,6 +253,58 @@ def test_the_prefix_stand_in_strips_only_the_extended_prefix():
     assert _host._plain_path("/repo") == "/repo"
 
 
+_BOM_SAMPLES = (
+    b"\xff\xfe\x00\x00{\x00\x00\x00",
+    b"\x00\x00\xfe\xff\x00\x00\x00{",
+    b"\xff\xfe{\x00",
+    b"\xfe\xff\x00{",
+    '{"a": 1}'.encode("utf-16-le"),
+    '{"a": 1}'.encode("utf-16-be"),
+    "\ufeff{}".encode("utf-8"),
+    b"{}",
+    b"",
+    b"{",
+    b"\x00{",
+    b"{\x00\x00",
+)
+
+
+def test_the_wide_bom_stand_in_matches_the_host():
+    # The pinned host supplies the real function in CI, so the stand-in only
+    # runs on a gateway without it; this is what keeps the two from drifting.
+    from kiro_crew.user_json import wide_bom_reason
+
+    for raw in _BOM_SAMPLES:
+        assert _host._wide_bom_reason(raw) == wide_bom_reason(raw), raw
+    assert _host._wide_bom_reason(b"\xff\xfe{\x00") == "it is saved as UTF-16; re-save it as UTF-8"
+    assert _host._wide_bom_reason('{"a": 1}'.encode("utf-16-le")) is not None
+    assert _host._wide_bom_reason(b"{}") is None
+
+
+def test_the_user_json_stand_in_matches_the_host():
+    from kiro_crew.user_json import loads_user_json
+
+    for text in ("\ufeff{}", "{}", '\ufeff{"a": [1]}'):
+        assert _host._loads_user_json(text) == loads_user_json(text)
+    with pytest.raises(json.JSONDecodeError):
+        _host._loads_user_json("\ufeff\ufeff{}")
+
+
+def test_settings_read_names_a_wide_file_through_the_stand_in(tmp_path, caplog):
+    path = tmp_path / "settings.json"
+    path.write_text('{"base_path": "x"}', encoding="utf-16")
+    with (
+        mock.patch.object(repository, "_settings_path", lambda: path),
+        mock.patch.object(repository, "wide_bom_reason", _host._wide_bom_reason),
+        mock.patch.object(repository, "loads_user_json", _host._loads_user_json),
+        caplog.at_level("WARNING", logger=repository.logger.name),
+    ):
+        assert repository._load_settings() == {"base_path": "", "model": ""}
+    assert [r.getMessage() for r in caplog.records if r.name == repository.logger.name] == [
+        f"Ignoring {path}: it is saved as UTF-16; re-save it as UTF-8"
+    ]
+
+
 @pytest.mark.asyncio
 async def test_the_compaction_stand_in_skips_the_cooperative_stop():
     assert _host._compaction_unknown(object(), "key") is True
