@@ -10,9 +10,17 @@ import { render, screen, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 const browse = vi.fn()
+const recentProjects = vi.fn()
 vi.mock('../src/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api')>()
-  return { ...actual, specApi: { ...actual.specApi, browse: (...a: unknown[]) => browse(...a) } }
+  return {
+    ...actual,
+    specApi: {
+      ...actual.specApi,
+      browse: (...a: unknown[]) => browse(...a),
+      recentProjects: (...a: unknown[]) => recentProjects(...a),
+    },
+  }
 })
 
 import ProjectPicker from '../src/components/ProjectPicker'
@@ -31,6 +39,7 @@ function renderPicker() {
 describe('spec-builder ProjectPicker failed listing', () => {
   beforeEach(() => {
     browse.mockReset()
+    recentProjects.mockReset().mockResolvedValue([])
   })
 
   it('shows the error with a retry instead of "No subfolders here"', async () => {
@@ -43,14 +52,14 @@ describe('spec-builder ProjectPicker failed listing', () => {
     expect(notice.textContent).toContain('403 path outside the allowed roots')
     expect(screen.queryByText(EMPTY)).toBeNull()
 
-    browse.mockResolvedValue({ path: '/zz/project', parent: '/zz', dirs: [], recents: [] })
+    browse.mockResolvedValue({ path: '/zz/project', parent: '/zz', dirs: [] })
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText(EMPTY)).toBeInTheDocument()
     expect(screen.queryByTestId('spec-builder-picker-error')).toBeNull()
   })
 
   it('keeps "No subfolders here" for a listing that succeeded empty', async () => {
-    browse.mockResolvedValue({ path: '/zz/project', parent: '/zz', dirs: [], recents: [] })
+    browse.mockResolvedValue({ path: '/zz/project', parent: '/zz', dirs: [] })
     renderPicker()
     fireEvent.click(screen.getByRole('button', { name: 'Choose a project folder' }))
     expect(await screen.findByText(EMPTY)).toBeInTheDocument()

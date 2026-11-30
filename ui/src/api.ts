@@ -5,7 +5,10 @@
 // grants. Every request goes through the host's permission-scoped client
 // (`useAppApi()`), which the page root hands to `setTransport`: a same-origin
 // fetch carrying the dashboard's session cookie, refused in the browser for any
-// path outside the manifest's grant. A non-2xx surfaces from that client as an
+// path outside the manifest's grant. Two host paths are read the same way, each
+// an exact entry in that grant: the model list (`GET /api/models`) and the
+// recent project folders (`GET /api/recent-projects`), the lists the built-in
+// read as dashboard code. A non-2xx surfaces from that client as an
 // error carrying the status and the raw body; it is read back here into a
 // `SpecApiError` carrying the backend's own `error` sentence and `code`.
 import type { ChatEmbedSendMeta } from '@kirocrew/app-sdk'
@@ -13,7 +16,7 @@ import type { ChatEmbedSendMeta } from '@kirocrew/app-sdk'
 const API = '/api/apps/spec-builder'
 
 /** Shown in the rail footer: app.json's version. */
-export const APP_VERSION = '0.1.2'
+export const APP_VERSION = '0.1.3'
 
 // ── domain types ──────────────────────────────────────────────────────────
 
@@ -136,8 +139,6 @@ export interface BrowseResponse {
   dirs: BrowseEntry[]
   /** true when `path` is (inside) a git repository — enables the worktree opt-in. */
   is_git?: boolean
-  /** Recently-used project folders, returned on the initial (empty-path) browse. */
-  recents?: string[]
 }
 
 export interface SettingsResponse {
@@ -244,10 +245,22 @@ function refusal(err: unknown): unknown {
   return new SpecApiError(msg, code)
 }
 
-async function req<T>(path: string, opts?: RequestInit): Promise<T> {
+/** One call to this app's own routes: *path* is relative to `/api/apps/spec-builder`. */
+function req<T>(path: string, opts?: RequestInit): Promise<T> {
+  return send<T>(API + path, opts)
+}
+
+/** One read of a host path the manifest declares as an exact `permissions.api`
+ *  entry (`=/api/models`, `=/api/recent-projects`). The scoped client refuses any
+ *  other host path, so this cannot reach past the grant. */
+function hostRead<T>(path: '/api/models' | '/api/recent-projects', signal?: AbortSignal): Promise<T> {
+  return send<T>(path, { signal })
+}
+
+async function send<T>(path: string, opts?: RequestInit): Promise<T> {
   let r: Response
   try {
-    r = await transport.raw(API + path, {
+    r = await transport.raw(path, {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       ...opts,
@@ -371,8 +384,16 @@ export const specApi = {
   getSettings: (signal?: AbortSignal) => req<{ base_path: string; model?: string }>('/settings', { signal }),
   saveSettings: (base_path: string, model: string) =>
     req<{ ok: boolean }>('/settings', { method: 'POST', body: JSON.stringify({ base_path, model }) }),
-  /** The host's model list for this caller (the app's GET /models). */
-  models: (signal?: AbortSignal) => req<unknown>('/models', { signal }),
+  /** The host's model list for this caller (`GET /api/models`, the list the
+   *  dashboard's own pickers show). */
+  models: (signal?: AbortSignal) => hostRead<unknown>('/api/models', signal),
+  /** The dashboard's recently used project folders (`GET /api/recent-projects`),
+   *  already filtered by the host to existing, non-sensitive directories. */
+  recentProjects: async (signal?: AbortSignal): Promise<string[]> => {
+    const body = await hostRead<{ dirs?: unknown }>('/api/recent-projects', signal)
+    const dirs = body && Array.isArray(body.dirs) ? body.dirs : []
+    return dirs.filter((d): d is string => typeof d === 'string' && d !== '')
+  },
   browse: (path: string, signal?: AbortSignal) => {
     // Not copy: a URL. Built through URLSearchParams so the remaining literal has
     // the same shape as every other endpoint path in this file.

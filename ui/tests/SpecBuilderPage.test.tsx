@@ -237,7 +237,8 @@ describe('NewSpecView — non-Latin description enables creation (issue #3002)',
         created.push(body)
         return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(JSON.stringify({ name: body.name })) })
       }
-      // /browse — both the picker's listing and the is-git probe.
+      // /browse (the picker's listing and the is-git probe), and the picker's
+      // /api/recent-projects read, which finds no folders in this empty `dirs`.
       return Promise.resolve({
         ok: true, status: 200,
         text: () => Promise.resolve(JSON.stringify({ path: '/tmp/p', parent: '/', dirs: [], is_git: false })),

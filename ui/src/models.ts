@@ -10,12 +10,12 @@ export interface ModelInfo {
 const AUTO_ONLY: ModelInfo[] = [{ name: 'auto', description: '' }]
 
 /**
- * The settings model picker's list. The built-in read the dashboard's shared
- * `useAvailableModels()` (`GET /api/models`); that path is outside this app's
- * API grant, and adoption refuses a widened grant, so the list comes through
- * the app's own `GET /models` route, which answers with the host's list for the
- * same caller. Until it arrives, or when the host cannot list models, only
- * `auto` is known, and the picker offers just "Default (inherit)".
+ * The settings model picker's list: the host's `GET /api/models`, the list the
+ * built-in read through the dashboard's shared `useAvailableModels()`. The
+ * manifest declares that one path as an exact entry (`=/api/models`), as the
+ * built-in's copy does, so the scoped client reads it and nothing beside it.
+ * Until it arrives, or when the host cannot list models, only `auto` is known,
+ * and the picker offers just "Default (inherit)".
  */
 export function useAvailableModels(): ModelInfo[] {
   const { data } = useQuery<ModelInfo[]>({

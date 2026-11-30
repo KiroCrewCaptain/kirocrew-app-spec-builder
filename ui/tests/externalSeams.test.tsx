@@ -7,7 +7,8 @@
  * - The transport: every call goes through the host's scoped client once the
  *   root has handed it over, and a refusal reads back as the backend's sentence
  *   and code.
- * - The model list: the app's own GET /models, "auto" alone until it answers.
+ * - The model list: the host's GET /api/models through the scoped client, "auto"
+ *   alone until it answers; the recent project folders: GET /api/recent-projects.
  * - The feature-detected names (`Select`, `guideCaution`) and the local stand-ins
  *   for the dashboard's framer-motion pulse and Radix overflow menu.
  */
@@ -145,7 +146,7 @@ describe('the model list', () => {
     return <QueryClientProvider client={client}>{children}</QueryClientProvider>
   }
 
-  it('offers auto alone until the app route answers, then the host list', async () => {
+  it('offers auto alone until the host route answers, then the host list', async () => {
     let answer: (r: Response) => void = () => {}
     const raw = vi.fn(() => new Promise<Response>((r) => { answer = r }))
     setTransport({ raw })
@@ -155,13 +156,48 @@ describe('the model list', () => {
       answer(new Response(JSON.stringify([{ name: 'auto' }, { name: 'model-a' }, { bad: 1 }]), { status: 200 }))
     })
     await waitFor(() => expect(result.current.map((m) => m.name)).toEqual(['auto', 'model-a']))
-    expect(raw).toHaveBeenCalledWith('/api/apps/spec-builder/models', expect.anything())
+    expect(raw).toHaveBeenCalledWith('/api/models', expect.anything())
   })
 
   it('keeps auto alone when the answer is not a list', async () => {
     setTransport({ raw: async () => new Response(JSON.stringify({ error: 'x' }), { status: 200 }) })
     const { result } = renderHook(() => useAvailableModels(), { wrapper })
     await waitFor(() => expect(result.current.map((m) => m.name)).toEqual(['auto']))
+  })
+
+  it('keeps auto alone when the scoped client refuses the read', async () => {
+    const raw = vi.fn(async () => {
+      throw Object.assign(new Error('API 403'), { status: 403, body: '{"error":"refused"}' })
+    })
+    setTransport({ raw })
+    const { result } = renderHook(() => useAvailableModels(), { wrapper })
+    await waitFor(() => expect(raw).toHaveBeenCalled())
+    expect(result.current.map((m) => m.name)).toEqual(['auto'])
+  })
+})
+
+describe('the recent project folders', () => {
+  it('reads the host list through the scoped client and keeps only folder strings', async () => {
+    const raw = vi.fn(
+      async () => new Response(JSON.stringify({ dirs: ['/w/a', 7, '', '/w/b', null] }), { status: 200 }),
+    )
+    setTransport({ raw })
+    await expect(specApi.recentProjects()).resolves.toEqual(['/w/a', '/w/b'])
+    expect(raw).toHaveBeenCalledWith('/api/recent-projects', expect.anything())
+  })
+
+  it('reads an answer without a list as no recents', async () => {
+    setTransport({ raw: async () => new Response(JSON.stringify({ error: 'x' }), { status: 200 }) })
+    await expect(specApi.recentProjects()).resolves.toEqual([])
+  })
+
+  it('surfaces a refusal as the API error', async () => {
+    setTransport({
+      raw: async () => {
+        throw Object.assign(new Error('API 403'), { status: 403, body: '{"error":"refused","code":"x"}' })
+      },
+    })
+    await expect(specApi.recentProjects()).rejects.toBeInstanceOf(SpecApiError)
   })
 })
 
