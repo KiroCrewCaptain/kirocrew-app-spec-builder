@@ -2669,7 +2669,7 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 					}),
 					/* @__PURE__ */ jsx("div", {
 						className: "flex-1 min-h-0 flex flex-col",
-						children: detail ? /* @__PURE__ */ jsx(ChatColumn, {
+						children: detail ? detail.chat_slot_owned === false ? null : /* @__PURE__ */ jsx(ChatColumn, {
 							name,
 							slotKey: detail.slot_key,
 							onSend: (msg, meta) => messageMutation.mutateAsync({
