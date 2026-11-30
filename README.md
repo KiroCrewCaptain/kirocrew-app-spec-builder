@@ -153,11 +153,11 @@ page open.
   **Where should specs be saved?** can move new specs to one folder of your
   choice instead. The list of specs and those settings are in
   `~/.kiro/crew/workspace/spec-builder/`, the answers you recorded are in
-  `~/.kiro/crew/apps/spec-builder/data/trust/spec-builder-decisions.json`
-  (`~/.kiro/crew/trust/spec-builder-decisions.json` on a Kiro Crew without App Kit
-  level 7's read-only directories; both under the folder you chose for Kiro Crew's data, if you moved it),
-  and each spec's conversation is
-  a chat session of its own, kept with your other sessions.
+  `~/.kiro/crew/apps/spec-builder/data/trust/spec-builder-decisions.json` (both
+  under the folder you chose for Kiro Crew's data, if you moved it; answers an
+  earlier release kept in `~/.kiro/crew/trust/spec-builder-decisions.json` are
+  moved there the first time the app reads them), and each spec's conversation
+  is a chat session of its own, kept with your other sessions.
 - **Model:** **Which model should run spec generation?** in **Settings** picks
   the model for spec agents; **Default (inherit)** uses the model your chats
   use.
@@ -173,9 +173,10 @@ page open.
 - **Remove it** (once it is installed from the App Store): the same menu,
   **Uninstall**. Everything is kept: the documents in your projects, the
   conversations, the list of specs, the settings and the recorded answers.
-  Even purging the app's data (`--purge-data`, under Development) deletes none
-  of these, because none of them is in the app's own folder; delete the two
-  paths above yourself if you want them gone. The copy that comes with Kiro Crew can be switched off but not
+  Purging the app's data (`--purge-data`, under Development) deletes only the
+  recorded answers, the one item in the app's own folder; delete the list of
+  specs and the settings (`~/.kiro/crew/workspace/spec-builder/`) yourself if you
+  want them gone. The copy that comes with Kiro Crew can be switched off but not
   removed.
 
 ## Troubleshooting / FAQ
@@ -216,10 +217,10 @@ public seam.
 | Path | What it is |
 |---|---|
 | `app.json` | The app manifest, including the `ui` entry, the `backend.hooks.routes` entry and the `l10n` listing copy |
-| `backend/routes.py` | `register_routes(ctx)`: the 21 route records the gateway serves under `/api/apps/spec-builder` |
+| `backend/routes.py` | `register_routes(ctx)`: the 20 route records the gateway serves under `/api/apps/spec-builder` |
 | `backend/handlers.py`, `backend/orchestration/` | The route handlers: create, messages and decisions, approvals, tasks, build and stop, rename, archive, duplicate, delete |
 | `backend/repository*.py`, `parsers.py`, `decisions.py`, `runtime.py` | The spec index, safe file access, git worktrees, the decision record, and the spec's chat session |
-| `backend/_host.py` | The only module that touches the gateway (by name, through `importlib`) |
+| `backend/_host.py` | The only module that touches the gateway: the App Kit context and the public backend SDK |
 | `skills/spec-workflow/` | The skill that tells the spec agent how to work |
 | `ui/src/` | The dashboard page (React), built against `@kirocrew/app-sdk` |
 | `ui/i18n/` | The page's strings in every language the dashboard ships |
@@ -232,20 +233,30 @@ public seam.
 
 ### What it needs from Kiro Crew
 
-Kiro Crew 0.13.0 or later (`minKiroCrewVersion`): App Kit level 1 structural
-route records (a 0.12.x gateway skips them, so the app's API would answer 404
-there) and `ctx.require_owner` (Start building and Pause), plus `ctx.scrub`
-(redaction of everything shown that the agent or a project wrote), `ctx.audit`
-(the security event log) and `ctx.data_dir`. A spec's agent is a dashboard chat
-session the app drives through `ctx.chat_slots` (App Kit level 7, declared as
-`permissions.chatSlots`): the turn, its queue, Pause, delete's archive, the
-transcript and the AutoNudge loop for the build. On an older Kiro Crew it reaches
-the chat runner, its session persistence and AutoNudge by name instead. The
-sandboxed process spawn for `git`, the critical tool-audit record and the
-no-follow file readers have no App Kit seam yet. `backend/_host.py` looks each
-name up through `importlib` and refuses the operation when one is missing;
-`register_routes` reports what is missing through the app's health. No other backend module names
-`kiro_crew` (`tests/test_no_host_imports.py`).
+A Kiro Crew at App Kit level 21 or later. The app reaches it only through public
+surfaces:
+
+- the App Kit context: `ctx.require_owner` (Start building and Pause), `ctx.scrub`
+  (redaction of everything shown that the agent or a project wrote), `ctx.audit`
+  (the security event log, with the fail-closed write that must land before any
+  `git` runs), `ctx.data_dir`, and `ctx.chat_slots` (declared as
+  `permissions.chatSlots`): a spec's agent is a dashboard chat session the app
+  opens with its project and model, sends to, pauses, archives and reads
+  through it, and the build's AutoNudge loop is armed and removed through it;
+- the backend SDK (`kiro_crew.apps.backend_sdk`): the sandboxed `git` run, the
+  sensitive-path check, the no-follow reads, the atomic writes, the no-replace
+  rename behind Duplicate, the check for a link that carries data out, and the
+  fenced-code scan of a long task list;
+- two host lists the page reads itself through its scoped client: the model list
+  (`GET /api/models`) and the recent projects (`GET /api/recent-projects`),
+  declared as exact `permissions.api` entries.
+
+`backend/_host.py` is the only module that touches them, and no other backend
+module names `kiro_crew` (`tests/test_no_host_imports.py`). On a Kiro Crew that
+lacks one of them the app's health says what is missing, and every request that
+needs it answers 503 `host_unsupported` with a sentence naming it; nothing runs on
+a weaker path. `minKiroCrewVersion` is 0.13.0, the first release whose route
+registry serves an installed app's routes at all.
 
 ### Install from a clone
 
@@ -265,8 +276,7 @@ with `app_execution_denied` until the app is trusted.
 of specs or the settings: they live outside the app's own folder (see
 [Settings & data](#settings--data)), so `--purge-data`, which deletes only that
 folder's `data/`, deletes the recorded answers there and nothing else. To remove
-the rest, delete `~/.kiro/crew/workspace/spec-builder/` (and, on a Kiro Crew without
-App Kit level 7's read-only directories, `~/.kiro/crew/trust/spec-builder-decisions.json`) yourself, and the
+the rest, delete `~/.kiro/crew/workspace/spec-builder/` yourself, and the
 `.kiro/specs/<name>/` folders in your projects if you want those gone too.
 
 ### Tests
