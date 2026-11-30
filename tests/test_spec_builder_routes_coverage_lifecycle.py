@@ -1,8 +1,12 @@
 """Spec Builder's HTTP handlers for an existing spec: detail, message, handoff, stop, delete.
 
 Then the route table the app registers, and the failure branches the happy paths
-never reach: swallowed filesystem errors, the git spawn seam, a reap race while
-halting git, and teardown, delete and handoff-unwind failures.
+never reach: swallowed filesystem errors, the git run through the backend SDK, a
+process that vanishes under it, and teardown, delete and handoff-unwind failures.
+
+A spec's worker slot goes through the bound context's real chat slot seam, which
+runs the gateway's own close (stubbed with ``_closed_by_gateway``) and judges a new
+slot's project with the new-chat route's own check (``_project``).
 """
 
 from __future__ import annotations
@@ -10,8 +14,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import urlencode
 
 import pytest
 from tests import spec_builder_routes_coverage_helpers
@@ -20,8 +27,8 @@ from tests.spec_builder_routes_coverage_helpers import (
     _OWNER_USER,
     CRED_NAME,
     _body,
+    _closed_by_gateway,
     _entry,
-    _FakeProc,
     _handoff_request,
     _mk,
     _no_rehydrate,
@@ -46,6 +53,34 @@ _no_autonudge = spec_builder_routes_coverage_helpers._no_autonudge
 _no_dispatch = spec_builder_routes_coverage_helpers._no_dispatch
 _pin_state_dir = spec_builder_routes_coverage_helpers._pin_state_dir
 _quiet_sel = spec_builder_routes_coverage_helpers._quiet_sel
+
+
+def _project(tmp_path: Path) -> Path:
+    """A project directory for a spec whose worker slot is opened anew.
+
+    The chat slot seam judges a new slot's project with the new-chat route's own
+    check, which on macOS refuses a directory overlapping the data home, and the
+    data home is ``tmp_path/kirocrew-home``: ``tmp_path`` itself is never a project.
+    """
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    return project
+
+
+async def _turn_raising_on_cancel(message: str) -> asyncio.Task:
+    """A running worker turn that raises ``RuntimeError(message)`` when cancelled."""
+    parked = asyncio.Event()
+
+    async def _turn() -> None:
+        parked.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError(message) from None
+
+    task = asyncio.ensure_future(_turn())
+    await finished(parked.wait(), "the worker turn to start")
+    return task
 
 
 # -- HTTP: detail, transcript, message ----------------------------------------
@@ -295,7 +330,8 @@ class TestHandleMessage:
 
     @pytest.mark.asyncio
     async def test_the_turn_is_relayed_and_the_spec_stamped(self, tmp_path, _no_dispatch):
-        _write_index({"demo": _entry(tmp_path / "demo", working_dir=str(tmp_path))})
+        project = _project(tmp_path)
+        _write_index({"demo": _entry(project / "demo", working_dir=str(project))})
         with _no_rehydrate():
             out = await r._handle_message(
                 _mk(
@@ -305,7 +341,7 @@ class TestHandleMessage:
                     match={"name": "demo"},
                     body={
                         "text": " draft it ",
-                        "spec_dir": str(tmp_path / "demo"),
+                        "spec_dir": str(project / "demo"),
                         "slot_key": "spec-builder-demo-0123abcd",
                     },
                 )
@@ -319,16 +355,17 @@ class TestHandleMessage:
     async def test_the_collapsed_pastes_ride_the_user_row(self, tmp_path, pasted):
         # The stored user row is what the transcript folds back into the paste chip.
         block = {"id": "p1", "seq": 1, "lines": 4, "content": "a\nb\nc\nd"}
-        _write_index({"demo": _entry(tmp_path / "demo")})
+        _write_index({"demo": _entry(_project(tmp_path) / "demo")})
         state = _State()
 
-        async def _passthrough(coro, *, state, slot):
-            return await coro
+        def _start(_state, _slot, turn):
+            # The seam's guarded start: only a task that runs the turn is needed here.
+            return asyncio.ensure_future(turn)
 
         with (
             _no_rehydrate(),
             mock.patch("kiro_crew.dashboard.chat_runner._run_chat", mock.AsyncMock()),
-            mock.patch("kiro_crew.dashboard.turn_dispatch.bounded_chat_turn", new=_passthrough),
+            mock.patch("kiro_crew.dashboard.turn_dispatch.spawn_guarded_turn", new=_start),
         ):
             out = await r._handle_message(
                 _mk(
@@ -411,22 +448,29 @@ class TestHandleHandoff:
         assert "spec_handoff_denied" in ops
 
     @pytest.mark.asyncio
-    async def test_a_missing_authorization_helper_also_fails_closed(self, tmp_path):
-        svc = mock.MagicMock()
+    async def test_a_missing_authorization_chokepoint_also_fails_closed(
+        self, tmp_path, _armed, _no_dispatch
+    ):
+        # AutoNudge runs, but the arm goes through the gateway's authorization
+        # chokepoint, looked up when it runs: without it nothing is armed or sent.
+        state = _State()
         with (
             _ready_handoff(),
-            mock.patch.object(r, "_autonudge_instance", lambda: svc),
-            mock.patch.object(r, "authorize_and_add_nudge", None),
+            _no_rehydrate(),
+            _closed_by_gateway(state),
+            mock.patch("kiro_crew.autonudge_authz.authorize_and_add_nudge", None),
         ):
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
-        assert out.status == 503 and _body(out)["code"] == "autonudge_unavailable"
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
+        assert out.status == 503 and _body(out)["code"] == "authorization_failed"
+        assert r._load_index()["demo"]["status"] == "planning"
+        _no_dispatch.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_second_handoff_is_409_rather_than_a_second_dispatch(
         self, tmp_path, _armed, _no_dispatch
     ):
         with _ready_handoff(), _no_rehydrate():
-            first = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+            first = await r._handle_handoff(_handoff_request(_project(tmp_path), _State()))
             assert first.status == 200
             second = await r._handle_handoff(
                 _mk(
@@ -480,8 +524,9 @@ class TestHandleHandoff:
         self, tmp_path, _armed, _no_dispatch, _quiet_sel
     ):
         _armed.authz.side_effect = RuntimeError("authz exploded")
-        with _ready_handoff(), _no_rehydrate():
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+        state = _State()
+        with _ready_handoff(), _no_rehydrate(), _closed_by_gateway(state):
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
         assert out.status == 503 and _body(out)["code"] == "authorization_failed"
         assert r._load_index()["demo"]["status"] == "planning"
         _no_dispatch.assert_not_called()
@@ -494,8 +539,9 @@ class TestHandleHandoff:
     @pytest.mark.asyncio
     async def test_a_refused_authorization_is_403_and_unwinds(self, tmp_path, _armed, _no_dispatch):
         _armed.authz.return_value = (None, "message limit reached", 0)
-        with _ready_handoff(), _no_rehydrate():
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+        state = _State()
+        with _ready_handoff(), _no_rehydrate(), _closed_by_gateway(state):
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
         assert out.status == 403 and _body(out)["code"] == "authorization_refused"
         assert "message limit reached" in _body(out)["error"]
         assert r._load_index()["demo"]["status"] == "planning"
@@ -509,7 +555,8 @@ class TestHandleHandoff:
         _armed.authz.return_value = (None, "refused", 0)
         slot = _Slot("spec-builder-demo-0123abcd")
         state = _State(**{"spec-builder-demo-0123abcd": slot})
-        with _ready_handoff(), _no_rehydrate():
+        # The gateway's close, which a wrongful teardown would run, takes the slot out.
+        with _ready_handoff(), _no_rehydrate(), _closed_by_gateway(state):
             out = await r._handle_handoff(_handoff_request(tmp_path, state))
         assert out.status == 403
         assert state._slots["spec-builder-demo-0123abcd"] is slot
@@ -524,12 +571,14 @@ class TestHandleHandoff:
 
         _armed.authz.side_effect = _authz_then_delete
         remove = mock.AsyncMock()
+        state = _State()
         with (
             _ready_handoff(),
             _no_rehydrate(),
+            _closed_by_gateway(state),
             mock.patch.object(r, "_remove_nudge_loop_for_slot", remove),
         ):
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
         assert out.status == 409 and _body(out)["code"] == "spec_changed_during_start"
         # Ours arrives after the delete's own by-name teardown, so it must be
         # removed here or it nudges a spec that is already gone.
@@ -540,7 +589,7 @@ class TestHandleHandoff:
         self, tmp_path, _armed, _no_dispatch
     ):
         with _ready_handoff("/spec/STOP"), _no_rehydrate():
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), _State()))
         assert _body(out) == {"ok": True, "status": "executing"}
         kwargs = _armed.authz.await_args.kwargs
         # Bounded: svc.add was called directly once, with max_cycles=0 -- an
@@ -779,7 +828,8 @@ class TestHandleDelete:
         state = _State(**{"spec-builder-demo-0123abcd": slot})
         with (
             mock.patch.object(r, "_remove_nudge_loop", mock.AsyncMock()),
-            mock.patch("kiro_crew.dashboard.chat_persistence.save_slot_off_loop", mock.AsyncMock()),
+            # The archive is the gateway's own close, which the seam runs.
+            _closed_by_gateway(state),
         ):
             out = await r._handle_delete(
                 _mk(
@@ -787,7 +837,9 @@ class TestHandleDelete:
                     "specs/demo",
                     state=state,
                     match={"name": "demo"},
-                    query=f"spec_dir={spec}&slot_key=spec-builder-demo-0123abcd",
+                    query=urlencode(
+                        {"spec_dir": str(spec), "slot_key": "spec-builder-demo-0123abcd"}
+                    ),
                 )
             )
         assert _body(out) == {"ok": True}
@@ -867,8 +919,6 @@ class TestRegisterRoutes:
             ("POST", f"{base}/settings"),
             ("GET", f"{base}/repo-info"),
             ("GET", f"{base}/browse"),
-            # The settings dialog's model list, answered by the host's handler.
-            ("GET", f"{base}/models"),
             ("GET", f"{base}/specs"),
             ("POST", f"{base}/specs"),
             ("GET", f"{base}/specs/{{name}}"),
@@ -980,104 +1030,106 @@ class TestFilesystemErrorsAreSwallowed:
         assert marker.exists()
 
 
-class TestPrepareGitSpawn:
-    def test_it_passes_the_sandbox_triple_straight_through(self):
-        argv = ["git", "-C", "/repo", "rev-parse"]
-        with mock.patch.object(
-            r, "sandboxed_spawn_argv", return_value=(["wrapped"], {"PATH": "/bin"}, "/tmp/env")
-        ) as wrap:
-            assert r._prepare_git_spawn(argv) == (["wrapped"], {"PATH": "/bin"}, "/tmp/env")
-        wrap.assert_called_once_with(argv)
-
-
-class TestHaltGitReapRace:
+class TestGitRunsThroughTheBackendSdk:
     @pytest.mark.asyncio
-    async def test_a_process_that_dies_during_the_reap_is_not_an_error(self):
-        proc = _FakeProc()
-        proc.wait = mock.AsyncMock(side_effect=ProcessLookupError())  # type: ignore
-        await r._halt_git(proc, "worktree")
-        assert proc.killed is True
+    async def test_the_argv_reaches_the_sandboxed_run_unchanged(self):
+        run = mock.AsyncMock(
+            return_value=subprocess.CompletedProcess(["git"], 0, b" /repo \n", b"")
+        )
+        with mock.patch.object(r, "run_sandboxed_async", run):
+            assert await r._git("/repo", "rev-parse", "--show-toplevel") == (0, "/repo", "")
+        # At the gateway's standard tier, the one every git child of this app runs at.
+        run.assert_awaited_once_with(
+            ["git", "-C", "/repo", "rev-parse", "--show-toplevel"], mode="standard"
+        )
+
+
+class TestGitProcessVanishes:
+    @pytest.mark.asyncio
+    async def test_a_process_that_vanishes_under_the_run_is_not_an_error(self, _quiet_sel):
+        # The backend SDK spawns, kills and reaps git. A run that fails because the
+        # process is already gone reads as "no git here", never a raise out of the
+        # request, and the failure is audited.
+        run = mock.AsyncMock(side_effect=ProcessLookupError())
+        with mock.patch.object(r, "run_sandboxed_async", run):
+            assert await r._git("/repo", "worktree", "prune") == (
+                r._GIT_UNAVAILABLE,
+                "",
+                "git unavailable: ProcessLookupError",
+            )
+        outcomes = [
+            c.kwargs["outcome"]
+            for c in _quiet_sel.log_api_access.call_args_list
+            if c.kwargs["operation"] == f"{r.APP_NAME}.git"
+        ]
+        assert outcomes == ["invoked", "error"]
 
 
 class TestTeardownFailureBranches:
     @pytest.mark.asyncio
-    async def test_a_registry_lookup_that_raises_reads_as_no_slot(self):
+    async def test_a_key_the_seam_refuses_reads_as_no_slot(self):
+        # The registry is read through the chat slot seam, which refuses a key that
+        # is not one of this app's before it looks: nothing of ours to tear down.
         state = _State()
         state.get_slot = mock.Mock(side_effect=RuntimeError("registry broken"))  # type: ignore
-        assert await r._teardown_worker_slot(state, "demo") is True
+        assert await r._teardown_worker_slot(state, "not a key") is True
+        state.get_slot.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_a_registry_pop_that_raises_does_not_stop_the_teardown(self):
-        class _StubbornRegistry(dict):
-            def pop(self, *_a, **_kw):
-                raise RuntimeError("frozen registry")
-
+    async def test_the_teardown_is_the_gateways_own_close(self):
+        # The registry pop and the closing save are the gateway's close, which the
+        # seam's archive runs once for this app's live slot.
         slot = _Slot("spec-builder-demo")
-        state = _State()
-        state._slots = _StubbornRegistry({"spec-builder-demo": slot})  # type: ignore[assignment]
-        with mock.patch(
-            "kiro_crew.dashboard.chat_persistence.save_slot_off_loop", mock.AsyncMock()
-        ) as save:
+        state = _State(**{"spec-builder-demo": slot})
+        with _closed_by_gateway(state) as close:
             assert await r._teardown_worker_slot(state, "demo") is True
-        save.assert_awaited_once()
+        close.assert_awaited_once_with(state, slot, "spec-builder-demo")
+        assert state.get_slot("spec-builder-demo") is None
 
     @pytest.mark.asyncio
     async def test_a_worker_task_that_raises_while_being_cancelled_is_tolerated(self):
         slot = _Slot("spec-builder-demo", running=True)
-        slot.task = mock.Mock()  # type: ignore[assignment]
+        slot.task = await _turn_raising_on_cancel("teardown blew up")
         state = _State(**{"spec-builder-demo": slot})
-
-        async def _explode(*_a, **_kw):
-            raise RuntimeError("teardown blew up")
-
-        with (
-            mock.patch("kiro_crew.dashboard.chat_persistence.save_slot_off_loop", mock.AsyncMock()),
-            mock.patch.object(asyncio, "wait_for", _explode),
-        ):
+        with _closed_by_gateway(state) as close:
             assert await r._teardown_worker_slot(state, "demo") is True
+        close.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_a_slot_that_cannot_be_put_back_after_a_failed_archive_still_reports_false(self):
-        class _NoWrites(dict):
-            def __setitem__(self, *_a, **_kw):
-                raise RuntimeError("frozen registry")
-
-            def pop(self, key, default=None):
-                return dict.pop(self, key, default)
-
+    async def test_a_close_that_does_not_commit_still_reports_false(self, _quiet_sel):
+        # The gateway puts back a slot whose closing save failed; the app reports the
+        # archive missing, so a delete keeps the spec for a retry.
         slot = _Slot("spec-builder-demo")
-        state = _State()
-        state._slots = _NoWrites({"spec-builder-demo": slot})  # type: ignore[assignment]
-        with mock.patch(
-            "kiro_crew.dashboard.chat_persistence.save_slot_off_loop",
-            mock.AsyncMock(side_effect=OSError("disk full")),
-        ):
+        state = _State(**{"spec-builder-demo": slot})
+        with _closed_by_gateway(state, fail=OSError("disk full")):
             assert await r._teardown_worker_slot(state, "demo", require_archive=True) is False
+        ops = [
+            c.kwargs["operation"].removeprefix("spec-builder.")
+            for c in _quiet_sel.log_api_access.call_args_list
+        ]
+        assert "spec_slot_archive_failed" in ops
 
     @pytest.mark.asyncio
     async def test_a_worker_task_that_raises_while_pausing_is_tolerated(self):
         slot = _Slot("spec-builder-demo", running=True)
-        task = mock.Mock()
-        task.done.return_value = False
-        slot.task = task  # type: ignore[assignment]
+        slot.task = await _turn_raising_on_cancel("pause blew up")
         state = _State(**{"spec-builder-demo": slot})
+        assert await r._halt_active_turn(state, "demo") is True
 
-        async def _explode(*_a, **_kw):
-            raise RuntimeError("pause blew up")
-
-        with mock.patch.object(asyncio, "wait_for", _explode):
-            assert await r._halt_active_turn(state, "demo") is True
-
-    def test_a_slot_that_rejects_the_synthesis_reset_is_tolerated(self):
-        class _NoSynthesis:
-            def __init__(self):
-                object.__setattr__(self, "_queue", ["queued"])
-
+    @pytest.mark.asyncio
+    async def test_a_slot_that_rejects_the_synthesis_reset_still_has_its_queue_dropped(self):
+        class _NoSynthesis(_Slot):
             def __setattr__(self, name, value):
-                raise RuntimeError("frozen slot")
+                if name == "_pending_synthesis" and getattr(self, "_ready", False):
+                    raise RuntimeError("frozen slot")
+                super().__setattr__(name, value)
 
-        slot = _NoSynthesis()
-        r._discard_queued_work(slot)
+        slot = _NoSynthesis("spec-builder-demo")
+        slot._queue = ["queued"]
+        slot._ready = True
+        state = _State(**{"spec-builder-demo": slot})
+        with _closed_by_gateway(state):
+            assert await r._teardown_worker_slot(state, "demo") is True
         assert slot._queue == []
 
 
@@ -1135,14 +1187,17 @@ class TestHandoffUnwindFailureBranches:
             return SimpleNamespace(id="loop-1"), None, 0
 
         _armed.authz.side_effect = _authz_then_delete
+        state = _State()
         with (
             _ready_handoff(),
             _no_rehydrate(),
+            _closed_by_gateway(state),
+            # The unwind removes the loop it armed by its captured slot key.
             mock.patch.object(
-                r, "_remove_nudge_loop", mock.AsyncMock(side_effect=OSError("store down"))
+                r, "_remove_nudge_loop_for_slot", mock.AsyncMock(side_effect=OSError("store down"))
             ),
         ):
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
         assert out.status == 409 and _body(out)["code"] == "spec_changed_during_start"
 
     @pytest.mark.asyncio
@@ -1159,7 +1214,13 @@ class TestHandoffUnwindFailureBranches:
                 raise OSError("index unwritable")
             return await real_touch(*a, **kw)
 
-        with _ready_handoff(), _no_rehydrate(), mock.patch.object(r, "_touch_spec", _touch):
-            out = await r._handle_handoff(_handoff_request(tmp_path, _State()))
+        state = _State()
+        with (
+            _ready_handoff(),
+            _no_rehydrate(),
+            _closed_by_gateway(state),
+            mock.patch.object(r, "_touch_spec", _touch),
+        ):
+            out = await r._handle_handoff(_handoff_request(_project(tmp_path), state))
         # The refusal the user needs to see survives the failed unwind.
         assert out.status == 403 and _body(out)["code"] == "authorization_refused"

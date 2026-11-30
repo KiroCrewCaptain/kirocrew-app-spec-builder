@@ -13,8 +13,12 @@ The floor:
   default directory is a session-local one for the same reason.
 * Every test runs with an App Kit context bound the way ``register_routes``
   binds the gateway's: the host's own ``AppContext`` (its real scrubber, audit
-  sink and owner gate) with a data directory under the test's data home. A test
-  that models a gateway without one of them replaces it.
+  sink, owner gate and ``ChatSlotSDK``, built for a manifest that declares
+  ``permissions.chatSlots``) with a data directory under the test's data home.
+  The chat slot seam reads the dashboard state it is not handed from its
+  ``http_app``: ``harness.mount`` points it at the test's own application, and
+  ``harness.use_dashboard_state`` at a state a test builds by hand. A test that
+  models a gateway without one of the seams replaces it.
 * ``_floor_monkeypatch`` is the floor's own ``MonkeyPatch``, as in Kiro Crew's
   suite: a test that calls ``monkeypatch.undo()`` must not put the real paths
   back for the rest of the test.
@@ -178,11 +182,25 @@ def _isolated_home(tmp_path: Path, _floor_monkeypatch: pytest.MonkeyPatch) -> Pa
     return home
 
 
-def make_ctx(home: Path):
-    """The host's own ``AppContext`` for this app, as the gateway builds it."""
+#: The permissions ``app.json`` declares that shape the context the gateway builds.
+_CONTEXT_PERMISSIONS = {"storage": True, "chatSlots": True}
+
+
+def make_ctx(home: Path, http_app=None):
+    """The host's own ``AppContext`` for this app, as the gateway builds it.
+
+    *http_app* stands in for the gateway's aiohttp application, which the chat slot
+    seam reads the dashboard state from when an AutoNudge call is handed none; a
+    plain mapping with no ``"state"`` by default.
+    """
     from kiro_crew.apps.context import build_app_context
 
-    return build_app_context("spec-builder", home / "apps" / "spec-builder" / "data")
+    return build_app_context(
+        "spec-builder",
+        home / "apps" / "spec-builder" / "data",
+        permissions=dict(_CONTEXT_PERMISSIONS),
+        http_app={} if http_app is None else http_app,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -194,6 +212,23 @@ def bound_ctx(_isolated_home: Path):
     _host.bind(ctx)
     yield ctx
     _host.unbind()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_outbox_claims():
+    """The decision outbox's process-local claims start and end empty in every test.
+
+    They are module sets (``decision_outbox._DELIVERIES_*``) that live as long as the
+    process, as they do in the gateway; a claim one test leaves must not block the
+    next test's delivery.
+    """
+    from backend.orchestration import decision_outbox
+
+    decision_outbox._DELIVERIES_INFLIGHT.clear()
+    decision_outbox._DELIVERIES_CONSUMED.clear()
+    yield
+    decision_outbox._DELIVERIES_INFLIGHT.clear()
+    decision_outbox._DELIVERIES_CONSUMED.clear()
 
 
 #: POSIX ``dir_fd`` pinning is unavailable, so the sentinel helpers fail closed

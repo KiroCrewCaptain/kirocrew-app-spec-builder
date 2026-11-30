@@ -84,6 +84,11 @@ async def test_persisted_transcript_is_served_and_redacted():
     calls: list[str] = []
 
     class _Log:
+        def get_metadata(self, key):
+            # The saved transcript records this app as its owner: the chat slot
+            # seam serves no other owner's saved rows.
+            return {"app": routes.APP_NAME}
+
         def read_messages(self, key):
             calls.append(key)
             return [
@@ -343,7 +348,7 @@ async def test_timestamps_are_validated_on_egress(tmp_path, monkeypatch):
             "stamped": {
                 "spec_dir": str(base / "stamped"),
                 "working_dir": str(tmp_path / "wd"),
-                "created_at": "glpat-IOSFODNN7EXAMPLE",
+                "created_at": _GITLAB_TOKEN,
                 "updated_at": {"nested": "junk"},
             }
         }
@@ -375,12 +380,13 @@ async def test_status_is_allowlisted_not_echoed(tmp_path, monkeypatch):
     The set is closed, so an unrecognised value now reads as "planning" -- which is
     also the truth for a spec with no live loop."""
     _redirect_state(monkeypatch, tmp_path)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    # No AutoNudge service: the chat slot seam's view of it is then None.
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
 
     class _Idle:
         running = False
 
-    injected = "planning glpat-IOSFODNN7EXAMPLE"
+    injected = f"planning {_GITLAB_TOKEN}"
     meta = {"spec_dir": "/p/s", "status": injected}
     routes._save_index({"s": dict(meta)})
     assert await routes._effective_status("s", meta, _Idle()) == "planning"
@@ -404,7 +410,7 @@ async def test_list_serves_only_allowlisted_statuses(tmp_path, monkeypatch):
             "odd": {
                 "spec_dir": str(base / "odd"),
                 "working_dir": str(tmp_path / "wd"),
-                "status": "glpat-IOSFODNN7EXAMPLE",
+                "status": _GITLAB_TOKEN,
             }
         }
     )
@@ -507,10 +513,13 @@ def test_the_host_still_exempts_only_these_roles_from_broadcast():
     caller opts in via ``broadcast_user=True`` (added so a message typed in a
     CHANNEL renders in its dashboard tab -- nothing rendered it optimistically
     there). This app never passes that opt-in, so all three roles are still
-    non-broadcast HERE; the third assertion is what keeps that true.
+    non-broadcast HERE; the third assertion is what keeps that true. The user row
+    of a turn this app relays is appended by the chat slot seam's ``send`` (and a
+    queued one by its ``_queue``), so those are held to it too.
     """
     import inspect
 
+    from kiro_crew.apps.chat_slot_sdk import ChatSlotSDK
     from kiro_crew.dashboard.state import _ChatSlot
 
     src = inspect.getsource(_ChatSlot.append)
@@ -520,11 +529,12 @@ def test_the_host_still_exempts_only_these_roles_from_broadcast():
     assert '(role != "user" or broadcast_user)' in src, (
         "the host no longer skips user rows by default; _NON_BROADCAST_ROLES is " "now stale"
     )
-    assert "broadcast_user" not in inspect.getsource(routes._dispatch_turn), (
-        "this app now opts into broadcasting user rows, so 'user' is broadcast "
-        "and must be REMOVED from _NON_BROADCAST_ROLES (its content would reach "
-        "every dashboard client unredacted)"
-    )
+    for relay in (routes._dispatch_turn, ChatSlotSDK.send, ChatSlotSDK._queue):
+        assert "broadcast_user" not in inspect.getsource(relay), (
+            f"{relay.__qualname__} now opts into broadcasting user rows, so 'user' is "
+            "broadcast and must be REMOVED from _NON_BROADCAST_ROLES (its content "
+            "would reach every dashboard client unredacted)"
+        )
 
 
 def test_queued_append_is_redacted_before_it_is_broadcast(monkeypatch):
@@ -533,7 +543,8 @@ def test_queued_append_is_redacted_before_it_is_broadcast(monkeypatch):
     slot = _RecordingSlot()
     secret = github_classic(seed=25)
 
-    routes._dispatch_turn(_NoopState(), slot, f"deploy with {secret} please")
+    # The slot is live in the state: the chat slot seam relays to a live slot only.
+    routes._dispatch_turn(_NoopState(slot), slot, f"deploy with {secret} please")
 
     assert slot.appended, "nothing was appended for a running slot"
     role, content = slot.appended[-1]
@@ -548,18 +559,15 @@ def test_queued_append_is_redacted_before_it_is_broadcast(monkeypatch):
     ), "the redaction leaked into the queue, so the agent would get scrubbed input"
 
 
-def test_no_broadcast_eligible_append_passes_raw_caller_text():
-    """Class guard: every slot.append whose role is NOT in the host's skip set
-    must route its content through the app's scrubber.
+def _broadcast_appends(src: str, scrubber: str) -> tuple[int, list[str]]:
+    """Every ``slot.append`` in *src* whose role is broadcast: (count, unscrubbed ones).
 
-    The `user` append is deliberately exempt -- `user` IS skipped, and the host's
-    own send path stores raw for the same reason (the author is the only reader;
-    redaction happens at the emit sites).
+    A row's content counts as scrubbed when it is the result of a call to
+    *scrubber* (a bare name, or an attribute such as ``self.<scrubber>``).
     """
-    src = routes_source()
-    tree = ast.parse(src)
-    offenders = []
-    for node in ast.walk(tree):
+    seen = 0
+    offenders: list[str] = []
+    for node in ast.walk(ast.parse(src)):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -572,17 +580,44 @@ def test_no_broadcast_eligible_append_passes_raw_caller_text():
         role = node.args[0].value
         if role in _NON_BROADCAST_ROLES:
             continue
+        seen += 1
         arg = node.args[1]
-        scrubbed = (
-            isinstance(arg, ast.Call)
-            and isinstance(arg.func, ast.Name)
-            and arg.func.id == "_redact"
+        called = getattr(arg, "func", None)
+        scrubbed = isinstance(arg, ast.Call) and (
+            (isinstance(called, ast.Name) and called.id == scrubber)
+            or (isinstance(called, ast.Attribute) and called.attr == scrubber)
         )
         if not scrubbed:
             offenders.append(f"{role} at line {node.lineno}")
-    assert not offenders, (
+    return seen, offenders
+
+
+def test_no_broadcast_eligible_append_passes_raw_caller_text():
+    """Class guard: every slot.append whose role is NOT in the host's skip set
+    must route its content through a scrubber.
+
+    The `user` append is deliberately exempt -- `user` IS skipped, and the host's
+    own send path stores raw for the same reason (the author is the only reader;
+    redaction happens at the emit sites).
+
+    The rows of a turn this app relays are appended by the chat slot seam (its
+    ``queued`` row among them), so the seam's own appends are held to the same
+    rule, through its redaction; the app's own source must add none unscrubbed.
+    """
+    from kiro_crew.apps import chat_slot_sdk
+
+    app_seen, app_offenders = _broadcast_appends(routes_source(), "_redact")
+    seam_seen, seam_offenders = _broadcast_appends(
+        inspect.getsource(chat_slot_sdk.ChatSlotSDK), "_redacted"
+    )
+    assert app_seen + seam_seen, "guard is vacuous: found no broadcast-eligible append"
+    assert not app_offenders, (
         "these appends are broadcast to every dashboard client but pass content "
-        f"that did not go through the app scrubber: {offenders}"
+        f"that did not go through the app scrubber: {app_offenders}"
+    )
+    assert not seam_offenders, (
+        "the chat slot seam broadcasts these appends of this app's relayed turns with "
+        f"content that did not go through its redaction: {seam_offenders}"
     )
 
 

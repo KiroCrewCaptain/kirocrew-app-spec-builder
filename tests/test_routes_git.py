@@ -2,8 +2,9 @@
 
 Every git run is audited to the security event log before it spawns and is
 refused when that audit cannot be written; a missing git or a refusing sandbox
-degrades instead of failing the request; a cancelled or failing git is killed on
-every exceptional exit; and worktree creation refuses an existing path.
+degrades instead of failing the request; git runs through the backend SDK's
+sandboxed run, awaited, so a cancelled request kills it; and worktree creation
+refuses an existing path.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import asyncio
 import inspect
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,88 +28,113 @@ from tests.routes_helpers import (  # noqa: F401
     _never_touch_the_real_state,
 )
 
-# ── atomic state writes and git auditing ─────────────────────────────────────
+# ── git auditing ─────────────────────────────────────────────────────────────
 
 
-def _stub_spawn(monkeypatch):
-    """Replace the sandboxed argv with a trivial no-op binary. The host running
-    the suite may have no sandbox backend available, and this test is about the
-    AUDIT contract, not about sandboxing or git itself."""
-    monkeypatch.setattr(
-        routes, "sandboxed_spawn_argv", lambda argv: ([sys.executable, "-c", ""], None, "")
-    )
+def _stub_run(monkeypatch, *, rc: int = 0, calls: list | None = None):
+    """Replace the backend SDK's sandboxed run with one that answers *rc*.
+
+    The host running the suite may have no sandbox backend, and these tests are
+    about the AUDIT contract, not about sandboxing or git itself.
+    """
+
+    async def _run(argv, *, mode="standard", **kwargs):
+        if calls is not None:
+            calls.append((list(argv), mode))
+        return subprocess.CompletedProcess(argv, rc, b"out\n", b"")
+
+    monkeypatch.setattr(routes, "run_sandboxed_async", _run)
+
+
+class _Sel:
+    """The security event log behind ``ctx.audit``: records each row it is handed."""
+
+    def __init__(self, *, fail_critical: bool = False, fail_queued: bool = False) -> None:
+        self.events: list[dict] = []
+        self.fail_critical = fail_critical
+        self.fail_queued = fail_queued
+
+    def log_api_access(self, **kw):
+        self.events.append(kw)
+        if kw.get("critical") and self.fail_critical:
+            raise OSError("audit log is unwritable")
+        if not kw.get("critical") and self.fail_queued:
+            raise RuntimeError("sel down")
+
+
+@pytest.fixture
+def sel_rows(monkeypatch):
+    """The rows ``ctx.audit`` writes, through the host's own audit writer."""
+    from kiro_crew.apps import audit_sdk
+
+    log = _Sel()
+    monkeypatch.setattr(audit_sdk, "sel", lambda: log)
+    return log
+
+
+def _git_rows(log: _Sel) -> list[dict]:
+    return [e for e in log.events if e.get("operation") == "spec-builder.git"]
 
 
 @pytest.mark.asyncio
-async def test_git_invocations_are_audited_to_sel(tmp_path, monkeypatch):
+async def test_git_invocations_are_audited_to_sel(tmp_path, monkeypatch, sel_rows):
     """The reported gap: this app spawns git against the user's repository, and a
-    worktree create/remove left no tool-invocation trail — only app-level
-    spec_worktree_* entries, which record neither what git ran nor whether it
-    failed. Every invocation and outcome now emits log_tool_invocation."""
-    events: list[dict] = []
+    worktree create/remove left no audit trail — only app-level spec_worktree_*
+    entries, which record neither what git ran nor whether it failed. Every
+    invocation and outcome is a ``spec-builder.git`` row of the app's audit seam."""
+    calls: list = []
+    _stub_run(monkeypatch, calls=calls)
+    rc, out, _err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
 
-    class _Sel:
-        def log_tool_invocation(self, **kw):
-            events.append(kw)
-
-        def log_api_access(self, **kw):
-            pass
-
-    monkeypatch.setattr(routes, "sel", lambda: _Sel())
-    _stub_spawn(monkeypatch)
-    rc, _out, _err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
-
+    events = _git_rows(sel_rows)
     outcomes = [e["outcome"] for e in events]
-    assert "invoked" in outcomes, "no invocation event recorded"
+    assert outcomes[0] == "invoked", outcomes
     assert outcomes[-1] in ("success", "failure"), f"no outcome event: {outcomes}"
-    assert all(e["tool_name"] == "git" for e in events)
-    assert events[0]["metadata"]["subcommand"] == "rev-parse"
+    assert all(e["caller"] == "app:spec-builder" and e["source"] == "app" for e in events)
+    assert events[0]["critical"] is True, "the invocation row is not the fail-closed write"
+    assert events[0]["resources"].startswith("rev-parse in ")
     # Coarse by design: the full argv is never logged (a branch name derives from
     # user input), only the subcommand + working directory.
     assert "--show-toplevel" not in json.dumps(events)
-    assert rc == 0
+    assert rc == 0 and out == "out"
+    # The sandboxed run gets the git argv at the standard tier, the built-in's tier.
+    assert calls == [(["git", "-C", str(tmp_path), "rev-parse", "--show-toplevel"], "standard")]
 
 
 @pytest.mark.asyncio
-async def test_git_outcome_audit_failure_does_not_break_the_command(tmp_path, monkeypatch):
+async def test_git_outcome_audit_failure_does_not_break_the_command(
+    tmp_path, monkeypatch, sel_rows
+):
     """An OUTCOME audit failure must not break a command that already ran.
 
     Narrowed from "auditing must never break the flow it audits": the INVOCATION
-    event is now a precondition for the spawn (a swallowed failure meant git ran on
-    the user's repository with no tool-invocation record at all). Losing the
-    outcome event afterwards is different — the process has already run, and
-    turning that into an error would report a successful command as failed.
+    event is a precondition for the spawn (a swallowed failure meant git ran on the
+    user's repository with no record at all). Losing the outcome event afterwards is
+    different — the process has already run, and turning that into an error would
+    report a successful command as failed.
     """
-    calls: list[str] = []
-
-    class _Sel:
-        def log_tool_invocation(self, **kw):
-            calls.append(kw.get("outcome", ""))
-            if kw.get("outcome") != "invoked":
-                raise RuntimeError("sel down")
-
-        def log_api_access(self, **kw):
-            pass
-
-    monkeypatch.setattr(routes, "sel", lambda: _Sel())
-    _stub_spawn(monkeypatch)
+    sel_rows.fail_queued = True
+    _stub_run(monkeypatch)
     rc, _out, _err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
     assert rc == 0
-    assert calls[0] == "invoked" and len(calls) > 1, calls
+    outcomes = [e["outcome"] for e in _git_rows(sel_rows)]
+    assert outcomes[0] == "invoked" and len(outcomes) > 1, outcomes
 
 
-# ── recents and settings IO off the loop; missing git degrades ───────────────
+# ── missing git degrades ─────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_missing_git_degrades_instead_of_500(tmp_path, monkeypatch):
+async def test_missing_git_degrades_instead_of_500(tmp_path, monkeypatch, sel_rows):
     """The reported crash: browsing a folder calls _repo_info -> _git, so on a
     host without git the FileNotFoundError propagated and the project picker's
     first request returned HTTP 500. The app is usable without git (the worktree
     option simply isn't offered), so it must degrade."""
-    monkeypatch.setattr(
-        routes, "sandboxed_spawn_argv", lambda argv: (["/nonexistent/git"], None, "")
-    )
+
+    async def _no_git(argv, **_kw):
+        raise FileNotFoundError(2, "No such file or directory", "git")
+
+    monkeypatch.setattr(routes, "run_sandboxed_async", _no_git)
 
     rc, out, err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
     assert rc == routes._GIT_UNAVAILABLE and out == ""
@@ -118,20 +145,23 @@ async def test_missing_git_degrades_instead_of_500(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_git_reports_unavailable_when_the_sandbox_refuses(tmp_path, monkeypatch):
-    """Same contract when the sandbox cannot build an argv at all — this host has
-    no sandbox backend, which is exactly how the suite hits that path."""
+async def test_git_reports_unavailable_when_the_sandbox_refuses(tmp_path, monkeypatch, sel_rows):
+    """Same contract when the sandbox cannot prepare the spawn at all: the SDK raises
+    the gateway's own SandboxUnavailableError, which is how a host without a sandbox
+    backend answers."""
+    from kiro_crew.apps.backend_sdk import SandboxUnavailableError
 
-    def _boom(_argv):
-        raise RuntimeError("sandbox backend unavailable")
+    async def _refused(argv, **_kw):
+        raise SandboxUnavailableError("sandbox backend unavailable")
 
-    monkeypatch.setattr(routes, "sandboxed_spawn_argv", _boom)
+    monkeypatch.setattr(routes, "run_sandboxed_async", _refused)
     rc, _out, err = await routes._git(str(tmp_path), "status")
     assert rc == routes._GIT_UNAVAILABLE
     assert "unavailable" in err
+    assert [e["outcome"] for e in _git_rows(sel_rows)] == ["invoked", "error"]
 
 
-# ── no async function touches the filesystem inline ──────────────────────────
+# ── worktree creation ────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
@@ -160,22 +190,24 @@ async def _async_value(v):
     return v
 
 
-# ── a minted slot key survives the commit; git needs its audit ───────────────
+# ── git needs its audit ──────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_git_refuses_to_run_when_the_invocation_cannot_be_audited(tmp_path, monkeypatch):
-    """The reported gap: _audit_tool returned silently when SEL was missing or its
-    log unwritable, so this app spawned git on the user's repository with no
-    tool-invocation record. The invocation event is a precondition for the spawn."""
+async def test_git_refuses_to_run_when_the_invocation_cannot_be_audited(
+    tmp_path, monkeypatch, bound_ctx
+):
+    """The reported gap: the invocation record was best-effort, so this app could
+    spawn git on the user's repository with no record. The invocation event is a
+    precondition for the spawn: a context without the audit seam runs no git."""
     spawned: list[list[str]] = []
 
-    def _spawn_prep(argv):
+    async def _spawn(argv, **_kw):
         spawned.append(argv)
         raise AssertionError("git was spawned without an audit record")
 
-    monkeypatch.setattr(routes, "_prepare_git_spawn", _spawn_prep)
-    monkeypatch.setattr(routes, "sel", None)
+    monkeypatch.setattr(routes, "run_sandboxed_async", _spawn)
+    monkeypatch.setattr(bound_ctx, "audit", None)
 
     rc, out, err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
 
@@ -183,12 +215,10 @@ async def test_git_refuses_to_run_when_the_invocation_cannot_be_audited(tmp_path
     assert "audit" in err
     assert spawned == []
 
-    # Outcome events stay best-effort: a failure there must not turn a command
-    # that already ran into an error.
     src = inspect.getsource(routes._git)
     gate = 'await asyncio.to_thread(_audit_tool, "invoked", subcommand, cwd, critical=True)'
     assert gate in src, "the invocation audit is not the critical, off-loop form"
-    assert src.index(gate) < src.index("_prepare_git_spawn"), "git is prepared before the audit"
+    assert src.index(gate) < src.index("run_sandboxed_async("), "git is spawned before the audit"
     # Outcome events stay queued and best-effort: they must NOT be critical, or a
     # failed log write would turn a command that already ran into an error.
     for outcome in ('"error"', '"success" if rc == 0 else "failure"'):
@@ -198,40 +228,33 @@ async def test_git_refuses_to_run_when_the_invocation_cannot_be_audited(tmp_path
     assert src.count('_audit_tool("error"') >= 1
 
 
-# ── git refuses when its invocation cannot be audited ────────────────────────
-
-
 @pytest.mark.asyncio
-async def test_git_refuses_when_only_the_durable_audit_write_fails(tmp_path, monkeypatch):
-    """The default log path ENQUEUES the event and a background writer flushes it, so
-    `_audit_tool` returning True proves only that the enqueue did not raise -- the
-    record can still be dropped when the log is unwritable, leaving git unaudited. The
-    invocation event is written with `critical=True`, which raises on a filesystem
-    failure.
+async def test_git_refuses_when_only_the_durable_audit_write_fails(
+    tmp_path, monkeypatch, sel_rows
+):
+    """The default audit path ENQUEUES the row and a background writer flushes it, so
+    a queued write only proves the enqueue did not raise -- the record can still be
+    dropped when the log is unwritable, leaving git unaudited. The invocation row is
+    written through ``record_or_raise`` with the log's ``critical`` flag, which
+    raises on a filesystem failure.
 
     The stub models exactly that asymmetry: a queued (non-critical) call succeeds, a
     critical one raises. A gate that never asked for durability would pass."""
     spawned: list[list[str]] = []
-    calls: list[dict] = []
 
-    def _spawn_prep(argv):
+    async def _spawn(argv, **_kw):
         spawned.append(argv)
         raise AssertionError("git was spawned without a durable audit record")
 
-    class _Sel:
-        def log_tool_invocation(self, **kw):
-            calls.append(kw)
-            if kw.get("critical"):
-                raise OSError("audit log is unwritable")
-
-    monkeypatch.setattr(routes, "_prepare_git_spawn", _spawn_prep)
-    monkeypatch.setattr(routes, "sel", lambda: _Sel())
+    monkeypatch.setattr(routes, "run_sandboxed_async", _spawn)
+    sel_rows.fail_critical = True
 
     rc, _out, err = await routes._git(str(tmp_path), "rev-parse", "--show-toplevel")
 
     assert rc == routes._GIT_UNAVAILABLE, rc
     assert "audit" in err
     assert spawned == [], "git ran despite the audit write failing"
+    calls = _git_rows(sel_rows)
     assert (
         calls and calls[0]["critical"] is True
     ), f"the invocation audit did not ask for a durable write: {calls}"
@@ -256,123 +279,81 @@ def test_audit_helper_defaults_to_queued():
     assert sig.parameters["critical"].default is False
 
 
-# ── non-finite timestamps; git is killed on every exceptional exit ───────────
+# ── git is killed with the request ───────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_cancelled_git_is_killed_before_the_handler_unwinds(tmp_path, monkeypatch):
-    """The reported leak: only `await proc.communicate()` tied git's lifetime to the
-    request. Cancel the handler mid-spawn and git ran on -- `worktree add` would
-    create a worktree and a branch after the request that asked for it was gone."""
-    client = _make_client(monkeypatch, tmp_path)
-    killed: list[str] = []
-    parked = asyncio.Event()
-    release = asyncio.Event()
+async def test_cancelled_git_is_killed_before_the_handler_unwinds(tmp_path, monkeypatch, sel_rows):
+    """The reported leak: only an await tied git's lifetime to the request. Cancel the
+    handler mid-run and git ran on -- `worktree add` would create a worktree and a
+    branch after the request that asked for it was gone.
 
-    class _HangingProc:
-        returncode = None
+    Driven through the REAL backend SDK run: only the sandbox's argv preparation is
+    replaced (with a child that would run for a minute), so the spawn, the cancel and
+    the kill are the gateway's own. The child must be dead when the cancellation
+    reaches the caller."""
+    from kiro_crew import sandbox
 
-        async def communicate(self):
-            # Signal from INSIDE the await the cancellation has to land on, rather
-            # than letting the test guess with a sleep. _git makes two to_thread
-            # hops before this point and _prepare_git_spawn forks a sandbox probe
-            # on first use, so any fixed delay races them: under load the cancel
-            # arrives before the spawn, proc is still None, and the test asserts
-            # against a teardown that never had a process to kill.
-            parked.set()
-            # The fake git hangs until the test cancels it. The release event is
-            # the cleanup path if the cancellation never reaches this await.
-            await release.wait()
-            raise AssertionError("unreachable")
+    real_spawn = sandbox.create_subprocess_limited
+    started: list = []
+    spawned = asyncio.Event()
 
-        def kill(self):
-            killed.append("kill")
-            self.returncode = -9
+    async def _prepare(argv, mode, *, env=None, strip_python_env=False, **_kw):
+        return [sys.executable, "-c", "import time; time.sleep(60)"], dict(os.environ), None
 
-        async def wait(self):
-            return self.returncode
+    async def _spawn(*argv, **kwargs):
+        proc = await real_spawn(*argv, **kwargs)
+        started.append(proc)
+        spawned.set()
+        return proc
 
-    async def _fake_spawn(*argv, **kwargs):
-        return _HangingProc()
+    monkeypatch.setattr(sandbox, "sandboxed_spawn_argv_async", _prepare)
+    monkeypatch.setattr(sandbox, "create_subprocess_limited", _spawn)
 
-    monkeypatch.setattr(routes, "create_subprocess_limited", _fake_spawn)
-    monkeypatch.setattr(routes, "_audit_tool", lambda *a, **k: True)
-    # Also stub the sandbox preparation. _git makes TWO to_thread hops before the
-    # spawn, and this one really probes the sandbox host and writes a scrubbed-env
-    # temp file -- work that can fork. Left real, it sits inside the window the
-    # wait below bounds, so on a heavily parallel shard the test failed on the
-    # timeout rather than on the behaviour it exists to check. The assertion is
-    # only about the process being killed, so sandbox preparation is setup here,
-    # not subject: stubbing it makes the window depend on scheduling alone.
-    monkeypatch.setattr(routes, "_prepare_git_spawn", lambda argv: (list(argv), {}, None))
-
-    await client.start_server()
+    task = asyncio.ensure_future(routes._git(str(tmp_path), "worktree", "add", "x"))
     try:
-        task = asyncio.ensure_future(routes._git(str(tmp_path), "worktree", "add", "x"))
-        await asyncio.wait_for(parked.wait(), timeout=30)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        await asyncio.wait_for(spawned.wait(), timeout=30)
     finally:
-        release.set()
-        await client.close()
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=30)
 
-    assert killed == ["kill"], "the spawned git process outlived the cancelled request"
-
-
-@pytest.mark.asyncio
-async def test_halt_git_tolerates_an_already_dead_process(tmp_path):
-    """The teardown runs on every exceptional exit, including ones where the process
-    never started or has already been reaped -- it must not raise there and mask the
-    original exception."""
-
-    class _Gone:
-        returncode = None
-
-        def kill(self):
-            raise ProcessLookupError()
-
-        async def wait(self):  # pragma: no cover - must not be reached
-            raise AssertionError("waited on a process that was already gone")
-
-    await routes._halt_git(None, "status")  # never spawned
-    await routes._halt_git(_Gone(), "status")  # died between the check and the kill
-
-    class _Reaped:
-        returncode = 0
-
-        def kill(self):  # pragma: no cover - must not be reached
-            raise AssertionError("killed an already-reaped process")
-
-        async def wait(self):  # pragma: no cover
-            raise AssertionError("waited on an already-reaped process")
-
-    await routes._halt_git(_Reaped(), "status")
+    (proc,) = started
+    assert proc.returncode is not None, "the spawned git process outlived the cancelled request"
+    outcomes = [e["outcome"] for e in _git_rows(sel_rows)]
+    assert outcomes == ["invoked", "error"], outcomes
 
 
-def test_git_kills_the_process_on_every_exceptional_exit():
-    """Source guard: the teardown is wired into the arm that re-raises, so a future
-    exception class added to _git cannot silently reintroduce the orphan. Asserts on
-    the CALL, not on a comment."""
+def test_git_awaits_the_sandboxed_run_directly():
+    """Source guard: the run is awaited in ``_git`` itself, never handed to a task, a
+    shield or a thread, so a cancelled request cancels the run, which kills its child.
+    Every arm that re-raises records the error first."""
     tree = ast.parse(routes_source())
     target = next(
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "_git"
     )
+    awaited = [
+        node.value.func.id
+        for node in ast.walk(target)
+        if isinstance(node, ast.Await)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+    ]
+    assert "run_sandboxed_async" in awaited
+    names = {n.attr if isinstance(n, ast.Attribute) else n.id for n in ast.walk(target) if isinstance(n, (ast.Attribute, ast.Name))}
+    assert not names & {"shield", "create_task", "ensure_future"}, names & {"shield", "create_task", "ensure_future"}
     reraise_arms = [
         handler
         for handler in (h for t in ast.walk(target) if isinstance(t, ast.Try) for h in t.handlers)
         if any(isinstance(n, ast.Raise) and n.exc is None for n in ast.walk(handler))
     ]
-    assert reraise_arms, "_git no longer re-raises; this guard needs rewriting"
+    assert reraise_arms, "_git no longer re-raises a cancellation; this guard needs rewriting"
     for arm in reraise_arms:
         calls = [
             n.func.id
             for n in ast.walk(arm)
             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
         ]
-        assert "_halt_git" in calls, (
-            "an arm of _git re-raises without calling _halt_git: a cancelled "
-            "worktree add would leave git running against the user's repository"
-        )
+        assert "_audit_tool" in calls, "an arm of _git re-raises without recording the error"

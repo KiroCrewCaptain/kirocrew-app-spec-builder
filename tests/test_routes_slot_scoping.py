@@ -1,15 +1,18 @@
 """Route tests: acquiring the spec's worker slot.
 
 Every slot goes through ``_ensure_worker_slot``, which adopts only a slot this
-app owns, scopes a new one, stamps the default model only on a bare slot,
-restores a cold slot's transcript after a gateway restart, and refuses a missing
-or invalid working dir or an identity that moves while it awaits.
+app owns, opens and scopes a new one through the chat slot seam (which stamps the
+project and the default model on a NEW slot only), restores a cold slot's
+transcript after a gateway restart, and refuses a missing or invalid working dir
+or an identity that moves while it awaits.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import re
 import types
 from pathlib import Path
 
@@ -26,15 +29,72 @@ from tests.routes_helpers import (  # noqa: F401
     _slot_stub,
 )
 
+#: The gateway's transcript restore, which the chat slot seam reads when it runs.
+_REHYDRATE = "kiro_crew.dashboard.chat_persistence.rehydrate_slot_from_history_async"
+
+
+def _no_rehydrate(monkeypatch) -> None:
+    """The gateway's transcript restore, answering "nothing restored".
+
+    The seam asks it for a key that holds a slot which is not this app's, and these
+    states are fakes the real restore cannot read.
+    """
+
+    async def _nothing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(_REHYDRATE, _nothing)
+
+
+def _audit_rows(monkeypatch) -> list[tuple[str, str, str]]:
+    """Record every audit row the app writes, as ``(operation, resources, outcome)``."""
+    rows: list[tuple[str, str, str]] = []
+
+    def _record(operation, resources="", outcome="success"):
+        rows.append((operation, resources, outcome))
+
+    monkeypatch.setattr(routes, "_audit", _record)
+    return rows
+
+
+def _creating_state(slot, *, created: list | None = None):
+    """A state with no slot under any key until the seam's ``open`` creates *slot*.
+
+    Shaped like the gateway's registry: ``get_or_create_slot`` stamps the asking app
+    (and a chosen model) on the slot it hands back and registers it, so ``get_slot``
+    answers it from then on.
+    """
+
+    class _State:
+        def __init__(self):
+            self._slots: dict = {}
+
+        def get_slot(self, key):
+            return self._slots.get(key)
+
+        def get_or_create_slot(self, name, app="", **kwargs):
+            if created is not None:
+                created.append(name)
+            slot.key = name
+            slot._app = app
+            if kwargs.get("model"):
+                slot.model = kwargs["model"]
+            self._slots[name] = slot
+            return slot
+
+    return _State()
+
+
 # ── handlers offload filesystem work; delete tears down the slot ─────────────
 
 
 @pytest.mark.asyncio
-async def test_teardown_refuses_a_slot_this_app_does_not_own():
+async def test_teardown_refuses_a_slot_this_app_does_not_own(monkeypatch):
     """Anti-collision: a slot whose _app is not ours must be left alone rather
     than deleted because its key happens to match."""
 
     class _Slot:
+        key = "spec-builder-x"
         _app = "some-other-app"
         running = False
         task = None
@@ -47,8 +107,18 @@ async def test_teardown_refuses_a_slot_this_app_does_not_own():
         def get_slot(self, key):
             return slots.get(key)
 
+    closed: list[str] = []
+
+    async def _close(_state, _slot, key):
+        # The gateway's close, which the seam's archive runs: it drops the slot.
+        closed.append(key)
+        slots.pop(key, None)
+
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _close)
+
     await routes._teardown_worker_slot(_State(), "x")
     assert "spec-builder-x" in slots
+    assert closed == [], "a slot this app does not own was closed"
 
 
 # ── atomic state writes and git auditing ─────────────────────────────────────
@@ -111,7 +181,8 @@ def test_create_arbitrates_the_index_before_touching_the_shared_slot():
         assert (
             acquisition not in src[:arbitration]
         ), "create acquires the shared slot before the index arbitration"
-    for mutation in ("slot.project =", "slot._app =", "slot.title ="):
+    # The title is set through the seam (``_title_slot``), not by a write on the slot.
+    for mutation in ("slot.project =", "slot._app =", "slot.title =", "_title_slot("):
         assert mutation not in src[:arbitration], f"{mutation} happens before arbitration"
     assert "_ensure_worker_slot(" in src[arbitration:]
 
@@ -126,10 +197,13 @@ async def test_discovered_spec_gets_a_scoped_slot(tmp_path, monkeypatch):
     one — unscoped. No _app (it surfaced in the main sidebar) and no project, so
     approved tools ran from the gateway's working directory instead of the user's
     project. Reading the spec now materializes a SCOPED slot."""
-    # The indexed working_dir now goes through _safe_dir; these fixtures use
-    # synthetic paths, so accept them (the validation itself is covered
-    # separately by test_indexed_working_dir_is_revalidated).
+    # The app's own re-validation of the indexed working_dir is covered separately
+    # (test_working_dir_absent_and_invalid_refuse_identically). The seam still judges
+    # the project of a new slot with the new-chat route's check, so it is a real
+    # directory.
     monkeypatch.setattr(routes, "_safe_dir", lambda raw, **_k: Path(raw))
+    project = tmp_path / "projects" / "thing"
+    project.mkdir(parents=True)
 
     created: list[str] = []
 
@@ -142,30 +216,26 @@ async def test_discovered_spec_gets_a_scoped_slot(tmp_path, monkeypatch):
         _titled = False
 
     slot = _Slot()
+    # Nothing exists yet under any key — the discovered-spec case.
+    state = _creating_state(slot, created=created)
 
-    class _State:
-        def get_slot(self, key):
-            return None  # nothing exists yet — the discovered-spec case
-
-        def get_or_create_slot(self, name, app=""):
-            created.append(name)
-            return slot
-
-    meta = {"working_dir": "/projects/thing", "spec_dir": "/projects/thing/.kiro/specs/found"}
-    out = await routes._ensure_worker_slot(_State(), "found", meta)
+    meta = {"working_dir": str(project), "spec_dir": str(project / ".kiro" / "specs" / "found")}
+    out = await routes._ensure_worker_slot(state, "found", meta)
 
     assert out is slot
     assert created == ["spec-builder-found"], "the missing slot was not created"
     assert slot._app == routes.APP_NAME, "slot left unscoped — it would show in the main sidebar"
-    assert (
-        slot.project == "/projects/thing"
-    ), "slot has no project — tools would run in the wrong dir"
+    assert slot.project == str(project), "slot has no project — tools would run in the wrong dir"
     assert slot._titled is True
 
 
 def test_every_slot_acquisition_goes_through_the_scoping_chokepoint():
-    """Source guard: no handler may call get_or_create_slot directly, or a future
-    endpoint reintroduces an unscoped slot."""
+    """Source guard: no handler may create a slot directly, or a future endpoint
+    reintroduces an unscoped slot.
+
+    The app never calls ``get_or_create_slot`` itself: the chat slot seam's ``open``
+    is the one creator, and its one call site is the scoping chokepoint.
+    """
 
     src = routes_source()
     sites = [
@@ -173,7 +243,14 @@ def test_every_slot_acquisition_goes_through_the_scoping_chokepoint():
         for ln in src.splitlines()
         if "get_or_create_slot(" in ln and not ln.strip().startswith("#")
     ]
-    assert len(sites) == 1, f"get_or_create_slot called outside the chokepoint: {sites}"
+    assert sites == [], f"get_or_create_slot called outside the seam: {sites}"
+    opens = [
+        ln.strip()
+        for ln in src.splitlines()
+        if re.search(r"slots(\(\))?\.open\(", ln) and not ln.strip().startswith("#")
+    ]
+    assert len(opens) == 1, f"a slot is opened outside the chokepoint: {opens}"
+    assert opens[0] in inspect.getsource(routes._ensure_worker_slot)
     for handler in (
         routes._handle_get,
         routes._handle_messages,
@@ -199,6 +276,8 @@ async def test_foreign_slot_is_not_silently_re_owned(monkeypatch):
     # synthetic paths, so accept them (the validation itself is covered
     # separately by test_indexed_working_dir_is_revalidated).
     monkeypatch.setattr(routes, "_safe_dir", lambda raw, **_k: Path(raw))
+    _no_rehydrate(monkeypatch)
+    audits = _audit_rows(monkeypatch)
 
     class _Foreign:
         key = "spec-builder-demo"
@@ -212,17 +291,18 @@ async def test_foreign_slot_is_not_silently_re_owned(monkeypatch):
         def get_slot(self, key):
             return foreign if key == "spec-builder-demo" else None
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kw):
             raise AssertionError("must not create over a foreign slot")
 
     out = await routes._ensure_worker_slot(_State(), "demo", {"working_dir": "/ours"})
     assert out is None, "a foreign slot was handed back as ours"
     assert foreign._app == "some-other-app", "foreign ownership was overwritten"
     assert foreign.project == "/other/project", "foreign slot was repointed"
+    assert ("spec_slot_foreign_denied", "demo: held by another owner", "denied") in audits
 
 
 @pytest.mark.asyncio
-async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeypatch):
+async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeypatch, tmp_path):
     """An UNSCOPED slot under our key is somebody else's conversation (a main-chat
     session that happens to be named `spec-builder-<x>`), and adopting it would
     rewrite its ownership, repoint its project and pull its transcript into this
@@ -232,8 +312,11 @@ async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeyp
     # synthetic paths, so accept them (the validation itself is covered
     # separately by test_indexed_working_dir_is_revalidated).
     monkeypatch.setattr(routes, "_safe_dir", lambda raw, **_k: Path(raw))
+    _no_rehydrate(monkeypatch)
+    audits = _audit_rows(monkeypatch)
 
-    # (a) already ours -> adopted and (re)scoped.
+    # (a) already ours -> adopted. It keeps the project it has: the seam stamps a
+    # project on a NEW slot only.
     class _Ours:
         key = "spec-builder-mine"
         _app = routes.APP_NAME
@@ -246,11 +329,11 @@ async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeyp
         def get_slot(self, key):
             return ours
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kw):
             raise AssertionError("should not recreate an existing owned slot")
 
     assert await routes._ensure_worker_slot(_StateOurs(), "mine", {"working_dir": "/p"}) is ours
-    assert ours.project == "/p"
+    assert ours.project == "", "an existing slot was repointed"
 
     # (b) unscoped -> refused, untouched.
     class _Bare:
@@ -265,13 +348,18 @@ async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeyp
         def get_slot(self, key):
             return bare
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kw):
             raise AssertionError("must not create over an unscoped slot")
 
     assert await routes._ensure_worker_slot(_StateBare(), "bare", {"working_dir": "/ours"}) is None
     assert bare._app == "" and bare.project == "/somebody/else"
+    assert ("spec_slot_foreign_denied", "bare: held by another owner", "denied") in audits
 
-    # (c) missing -> created and scoped.
+    # (c) missing -> created and scoped. The seam judges a new slot's project, so
+    # it is a real directory.
+    new_project = tmp_path / "new"
+    new_project.mkdir()
+
     class _New:
         key = "spec-builder-fresh"
         _app = ""
@@ -279,16 +367,13 @@ async def test_only_our_own_slot_is_adopted_and_a_missing_one_is_created(monkeyp
         _titled = False
 
     fresh = _New()
+    state = _creating_state(fresh)
 
-    class _StateNew:
-        def get_slot(self, key):
-            return None
-
-        def get_or_create_slot(self, name, app=""):
-            return fresh
-
-    assert await routes._ensure_worker_slot(_StateNew(), "fresh", {"working_dir": "/new"}) is fresh
-    assert fresh._app == routes.APP_NAME and fresh.project == "/new"
+    assert (
+        await routes._ensure_worker_slot(state, "fresh", {"working_dir": str(new_project)})
+        is fresh
+    )
+    assert fresh._app == routes.APP_NAME and fresh.project == str(new_project)
 
 
 @pytest.mark.asyncio
@@ -300,6 +385,8 @@ async def test_default_model_is_stamped_on_a_bare_slot(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, "_SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(routes, "_STATE_DIR", tmp_path)
     routes._save_settings({"base_path": "", "model": "test-model-x"})
+    # The seam judges a new slot's project, so it is a real directory.
+    (tmp_path / "new").mkdir()
 
     class _New:
         key = "spec-builder-fresh"
@@ -310,14 +397,9 @@ async def test_default_model_is_stamped_on_a_bare_slot(monkeypatch, tmp_path):
 
     fresh = _New()
 
-    class _State:
-        def get_slot(self, key):
-            return None
-
-        def get_or_create_slot(self, name, app=""):
-            return fresh
-
-    out = await routes._ensure_worker_slot(_State(), "fresh", {"working_dir": "/new"})
+    out = await routes._ensure_worker_slot(
+        _creating_state(fresh), "fresh", {"working_dir": str(tmp_path / "new")}
+    )
     assert out is fresh
     assert fresh.model == "test-model-x", "the app default was not stamped"
 
@@ -361,6 +443,8 @@ async def test_empty_default_model_leaves_the_slot_inheriting(monkeypatch, tmp_p
     monkeypatch.setattr(routes, "_SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(routes, "_STATE_DIR", tmp_path)
     routes._save_settings({"base_path": "", "model": ""})
+    # The seam judges a new slot's project, so it is a real directory.
+    (tmp_path / "new").mkdir()
 
     class _New:
         key = "spec-builder-plain"
@@ -371,14 +455,9 @@ async def test_empty_default_model_leaves_the_slot_inheriting(monkeypatch, tmp_p
 
     fresh = _New()
 
-    class _State:
-        def get_slot(self, key):
-            return None
-
-        def get_or_create_slot(self, name, app=""):
-            return fresh
-
-    out = await routes._ensure_worker_slot(_State(), "plain", {"working_dir": "/new"})
+    out = await routes._ensure_worker_slot(
+        _creating_state(fresh), "plain", {"working_dir": str(tmp_path / "new")}
+    )
     assert out is fresh
     assert fresh.model == "", "an empty default must not stamp anything"
 
@@ -436,6 +515,8 @@ async def test_detail_refuses_when_the_slot_is_foreign(tmp_path, monkeypatch):
     session -- the user could read it, message into it and approve its tool
     calls from this app."""
     client = _make_client(monkeypatch, tmp_path)
+    _no_rehydrate(monkeypatch)
+    audits = _audit_rows(monkeypatch)
     spec_dir = tmp_path / "wd" / ".kiro" / "specs" / "hijacked"
     spec_dir.mkdir(parents=True)
     routes._save_index(
@@ -453,7 +534,7 @@ async def test_detail_refuses_when_the_slot_is_foreign(tmp_path, monkeypatch):
         def get_slot(self, key):
             return _Foreign()
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kw):
             raise AssertionError("must not create over a foreign slot")
 
     client.app["state"] = _State()
@@ -466,6 +547,7 @@ async def test_detail_refuses_when_the_slot_is_foreign(tmp_path, monkeypatch):
 
     assert resp.status == 409, "detail served a spec whose session belongs to another app"
     assert "another app" in body.get("error", "")
+    assert ("spec_slot_foreign_denied", "hijacked: held by another owner", "denied") in audits
 
 
 # ── every ownership check is exact ───────────────────────────────────────────
@@ -479,21 +561,20 @@ async def test_pause_refuses_an_unscoped_slot():
     app's Stop button, losing that turn's response. Ownership must be EXACT here,
     as it already is in _ensure_worker_slot and _teardown_worker_slot."""
     stopped: list[str] = []
-    cancelled = {"v": False}
+    turns: list[asyncio.Task] = []
 
-    class _Task:
-        def cancel(self):
-            cancelled["v"] = True
-
-        def done(self):
-            return False
+    def _turn() -> asyncio.Task:
+        # A real task: the seam's stop cancels it and waits, bounded, for it to end.
+        turn = asyncio.ensure_future(asyncio.Event().wait())
+        turns.append(turn)
+        return turn
 
     class _Slot:
         def __init__(self, owner):
             self.key = "spec-builder-shared"
             self._app = owner
             self.running = True
-            self.task = _Task()
+            self.task = _turn()
 
     class _Sessions:
         async def stop_turn(self, key, force=False):
@@ -508,19 +589,23 @@ async def test_pause_refuses_an_unscoped_slot():
 
         return _State()
 
-    for owner in (None, "", "some-other-app"):
-        stopped.clear()
-        cancelled["v"] = False
-        slot = _Slot(owner)
-        assert (
-            await routes._halt_active_turn(_state_for(slot), "shared") is False
-        ), f"stopped a turn on a slot owned by {owner!r}"
-        assert stopped == [] and cancelled["v"] is False
+    try:
+        for owner in (None, "", "some-other-app"):
+            stopped.clear()
+            slot = _Slot(owner)
+            assert (
+                await routes._halt_active_turn(_state_for(slot), "shared") is False
+            ), f"stopped a turn on a slot owned by {owner!r}"
+            assert stopped == [] and not slot.task.cancelled() and not slot.task.done()
 
-    # Our own slot is still stopped.
-    ours = _Slot(routes.APP_NAME)
-    assert await routes._halt_active_turn(_state_for(ours), "shared") is True
-    assert stopped and cancelled["v"] is True
+        # Our own slot is still stopped.
+        ours = _Slot(routes.APP_NAME)
+        assert await routes._halt_active_turn(_state_for(ours), "shared") is True
+        assert stopped and ours.task.cancelled()
+    finally:
+        for turn in turns:
+            turn.cancel()
+        await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), timeout=5)
 
 
 def test_every_ownership_check_is_exact():
@@ -543,7 +628,12 @@ async def test_messages_refuses_a_foreign_transcript(tmp_path, monkeypatch):
     refusal and served the transcript anyway -- somebody else's conversation read
     out through this app. Same refusal the detail endpoint already makes."""
     client = _make_client(monkeypatch, tmp_path)
-    routes._save_index({"shared": {"spec_dir": "/s/shared", "working_dir": "/w"}})
+    _no_rehydrate(monkeypatch)
+    audits = _audit_rows(monkeypatch)
+    # A usable working dir, so the refusal is the ownership one: the working-dir
+    # check runs before the seam's open would refuse the foreign slot.
+    (tmp_path / "w").mkdir()
+    routes._save_index({"shared": {"spec_dir": "/s/shared", "working_dir": str(tmp_path / "w")}})
 
     class _Foreign:
         key = "spec-builder-shared"
@@ -555,7 +645,7 @@ async def test_messages_refuses_a_foreign_transcript(tmp_path, monkeypatch):
         def get_slot(self, key):
             return _Foreign()
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kw):
             raise AssertionError("must not create over a foreign slot")
 
     client.app["state"] = _State()
@@ -568,22 +658,41 @@ async def test_messages_refuses_a_foreign_transcript(tmp_path, monkeypatch):
 
     assert resp.status == 409, "served a transcript belonging to another app"
     assert "private" not in json.dumps(body)
+    assert ("spec_slot_foreign_denied", "shared: held by another owner", "denied") in audits
 
 
 # ── Cold worker slot after a gateway restart ─────────────────────────────────
 
 
+class _SavedTranscripts:
+    """The gateway's conversation log: the owner every saved transcript records.
+
+    The chat slot seam reads it before it restores or opens a key with no live slot:
+    a transcript another owner records is never brought back.
+    """
+
+    def __init__(self, owner: str):
+        self.owner = owner
+
+    def get_metadata(self, _history_key):
+        return {"app": self.owner} if self.owner else None
+
+    def read_messages(self, _history_key):
+        return []
+
+
 class _RestartState:
     """A gateway that came back up: no live slots, transcripts still on disk."""
 
-    def __init__(self):
+    def __init__(self, *, saved_owner: str = ""):
         self._slots: dict = {}
         self.created: list[str] = []
+        self.conversation_log = _SavedTranscripts(saved_owner)
 
     def get_slot(self, key):
         return self._slots.get(key)
 
-    def get_or_create_slot(self, name, app=""):
+    def get_or_create_slot(self, name, app="", **_kwargs):
         self.created.append(name)
         slot = self._slots.get(name)
         if slot is None:
@@ -610,7 +719,15 @@ def _stub_restore(monkeypatch, state, *, app: str, messages: list[str]):
         state._slots[slot_key] = slot
         return slot
 
-    monkeypatch.setattr(routes, "rehydrate_slot_from_history_async", _restore)
+    monkeypatch.setattr(_REHYDRATE, _restore)
+
+
+def _project(tmp_path: Path) -> Path:
+    """The spec's working dir: a real directory, never ``tmp_path`` itself (on macOS
+    the seam refuses a project that overlaps the data home under it)."""
+    project = tmp_path / "wd"
+    project.mkdir(exist_ok=True)
+    return project
 
 
 @pytest.mark.asyncio
@@ -621,10 +738,10 @@ async def test_restart_restores_the_worker_transcript(tmp_path, monkeypatch):
     the whole transcript was still on disk under the same key. A cold slot now
     rehydrates from history before anything creates an empty one."""
     _redirect_state(monkeypatch, tmp_path)
-    state = _RestartState()
+    state = _RestartState(saved_owner=routes.APP_NAME)
     _stub_restore(monkeypatch, state, app=routes.APP_NAME, messages=["build me a spec", "on it"])
 
-    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(tmp_path)})
+    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(_project(tmp_path))})
 
     assert slot is not None
     assert [m["content"] for m in slot.messages] == [
@@ -641,12 +758,16 @@ async def test_restore_does_not_adopt_another_apps_transcript(tmp_path, monkeypa
     rehydration became a way to pull another app's conversation (and its project
     dir) into this app, which the live-slot check explicitly forbids."""
     _redirect_state(monkeypatch, tmp_path)
-    state = _RestartState()
+    audits = _audit_rows(monkeypatch)
+    state = _RestartState(saved_owner="some-other-app")
     _stub_restore(monkeypatch, state, app="some-other-app", messages=["their work"])
 
-    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(tmp_path)})
+    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(_project(tmp_path))})
 
     assert slot is None, "a foreign transcript was adopted"
+    assert state._slots == {}, "the foreign transcript was brought into the dashboard"
+    assert state.created == [], "an empty slot was opened over the foreign transcript"
+    assert ("spec_slot_foreign_denied", "s1: held by another owner", "denied") in audits
 
 
 @pytest.mark.asyncio
@@ -654,28 +775,31 @@ async def test_restore_failure_still_yields_a_working_slot(tmp_path, monkeypatch
     """Fail-open on the RESTORE only: a malformed or unreadable transcript must
     not take the spec offline. The user loses scrollback, not the app."""
     _redirect_state(monkeypatch, tmp_path)
-    state = _RestartState()
+    state = _RestartState(saved_owner=routes.APP_NAME)
+    restores: list[str] = []
 
-    async def _boom(*_a, **_k):
+    async def _boom(_state, slot_key, **_k):
+        restores.append(slot_key)
         raise OSError("history is corrupt")
 
-    monkeypatch.setattr(routes, "rehydrate_slot_from_history_async", _boom)
+    monkeypatch.setattr(_REHYDRATE, _boom)
 
-    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(tmp_path)})
+    slot = await routes._ensure_worker_slot(state, "s1", {"working_dir": str(_project(tmp_path))})
 
+    assert restores, "the restore was never attempted"
     assert slot is not None, "a broken transcript took the spec offline"
     assert getattr(slot, "_app", None) == routes.APP_NAME
 
 
 def test_transcript_restore_runs_before_slot_creation():
-    """Source guard: the restore must precede get_or_create_slot. Core's resume
-    returns early when a slot already exists, so creating the empty slot first
-    permanently hides the transcript -- including from the user's own manual
-    resume in the sidebar."""
-    # Compare CODE only: the docstring names get_or_create_slot too.
+    """Source guard: the restore must precede the slot's creation, the seam's
+    ``open``. Core's resume returns early when a slot already exists, so creating
+    the empty slot first permanently hides the transcript -- including from the
+    user's own manual resume in the sidebar."""
+    # Compare CODE only: the docstring names the seam's open too.
     body = inspect.getsource(routes._ensure_worker_slot).split('"""')[-1]
     assert body.index("_restore_worker_transcript") < body.index(
-        "get_or_create_slot"
+        "slots.open("
     ), "the empty slot is created before the transcript is restored"
 
 
@@ -817,7 +941,7 @@ def _identity_state(slot_key: str, *, slot=None):
         def get_slot(self, key):
             return self._slots.get(key)
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **_kwargs):
             created.append(name)
             made = types.SimpleNamespace(key=name, _app=app, project="", _titled=False)
             self._slots[name] = made
@@ -875,21 +999,36 @@ async def test_stable_identity_still_acquires_the_slot(monkeypatch, tmp_path):
     """The control: nothing moves, so the slot is acquired and scoped as before.
     Without this, refusing unconditionally would also pass the two tests above."""
     monkeypatch.setitem(routes._SLOT_KEYS, _IDENTITY_SPEC, "spec-builder-stable")
+    project = tmp_path / "wd"
+    project.mkdir()
     ours = types.SimpleNamespace(
         key="spec-builder-stable", _app=routes.APP_NAME, project="", _titled=False
     )
-    state, _ = _identity_state("spec-builder-stable", slot=ours)
+    state, created = _identity_state("spec-builder-stable", slot=ours)
 
-    got = await routes._ensure_worker_slot(state, _IDENTITY_SPEC, {"working_dir": str(tmp_path)})
+    got = await routes._ensure_worker_slot(state, _IDENTITY_SPEC, {"working_dir": str(project)})
     assert got is ours, "a stable identity failed to acquire its own slot"
-    assert got.project == str(tmp_path), "the slot was not scoped to the spec's project"
+    # The seam stamps a project on a NEW slot only: an existing one keeps its own.
+    assert got.project == "", "an existing slot was repointed"
+    assert created == []
+
+    # With no slot yet, the one opened under the captured key is scoped to the project.
+    fresh_state, created = _identity_state("spec-builder-stable")
+    fresh = await routes._ensure_worker_slot(
+        fresh_state, _IDENTITY_SPEC, {"working_dir": str(project)}
+    )
+    assert created == ["spec-builder-stable"], "the slot was not opened under the captured key"
+    assert fresh is not None
+    assert fresh.project == str(project), "the slot was not scoped to the spec's project"
 
 
 def test_slot_key_is_resolved_once_and_both_awaits_are_guarded():
     """Source guard on the CALLS and their ORDER, not on a comment.
 
-    One resolution before any await, and an identity re-check after each await.
-    A second resolution anywhere in the body is the bug this round fixed.
+    One resolution before any await, and an identity re-check after each await:
+    the transcript restore, the working-dir check (with the settings read beside
+    it) and the seam's ``open``, which awaits its own saved-transcript and project
+    checks. A second resolution anywhere in the body is the bug this round fixed.
     """
     src = inspect.getsource(routes._ensure_worker_slot)
     assert src.count("_slot_key(name)") == 1, (
@@ -900,17 +1039,19 @@ def test_slot_key_is_resolved_once_and_both_awaits_are_guarded():
     awaits = [
         src.index("await _restore_worker_transcript("),
         src.index("await asyncio.to_thread(_safe_dir"),
+        src.index("await asyncio.to_thread(_load_settings)"),
+        src.index("await slots.open("),
     ]
     assert resolve < min(awaits), "the identity is captured after an await"
     guards = [
         i for i in range(len(src)) if src.startswith("_slot_identity_moved(name, slot_key)", i)
     ]
-    assert len(guards) == 2, f"expected 2 identity re-checks, found {len(guards)}"
+    assert len(guards) == 3, f"expected 3 identity re-checks, found {len(guards)}"
     for a in awaits:
         assert any(g > a for g in guards), "an await is not followed by an identity re-check"
     # Creation must use the captured key.
-    assert (
-        "get_or_create_slot(name=slot_key" in src
+    assert re.search(
+        r"await slots\.open\(\s*state,\s*slot_key\b", src
     ), "slot creation does not use the captured identity"
 
 

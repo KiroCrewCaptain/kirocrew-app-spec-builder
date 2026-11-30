@@ -22,7 +22,6 @@ from .handlers import (  # noqa: F401 - looked up by name at call time (_route)
     _handle_list,
     _handle_message,
     _handle_messages,
-    _handle_models,
     _handle_put_settings,
     _handle_recover_decision,
     _handle_repo_info,
@@ -43,8 +42,6 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/settings", "_handle_put_settings"),
     ("GET", "/repo-info", "_handle_repo_info"),
     ("GET", "/browse", "_handle_browse"),
-    # The settings dialog's model list (the host's own list; see _handle_models).
-    ("GET", "/models", "_handle_models"),
     ("GET", "/specs", "_handle_list"),
     ("POST", "/specs", "_handle_create"),
     ("GET", "/specs/{name}", "_handle_get"),
@@ -66,6 +63,19 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("DELETE", "/specs/{name}", "_handle_delete"),
 )
 
+#: The handlers that never read or act on a spec's worker slot, so they run on a
+#: gateway without ``ctx.chat_slots``. Every other route refuses there: a new route
+#: needs the slots unless it is listed here.
+_SLOTLESS_HANDLERS: frozenset[str] = frozenset(
+    {
+        "_handle_get_settings",
+        "_handle_put_settings",
+        "_handle_repo_info",
+        "_handle_browse",
+        "_handle_title",
+    }
+)
+
 
 def _route(handler_name: str):
     """The ``(request, ctx)`` handler the registry calls for *handler_name*.
@@ -73,13 +83,21 @@ def _route(handler_name: str):
     The handler is looked up in this module by name on every call, so a patch of
     the name is seen. The registry takes a disabled app's routes down, so there is
     no enabled check here (the built-in needed one: its routes were wired once at
-    startup and stayed callable).
+    startup and stayed callable). A signed-in request on a gateway that lacks the
+    backend SDK, the App Kit level or (for a route that needs it) ``ctx.chat_slots``
+    is refused with 503 ``host_unsupported`` and one denial row.
     """
+
+    needs_chat_slots = handler_name not in _SLOTLESS_HANDLERS
 
     async def _call(request: web.Request, ctx: Any) -> web.StreamResponse:
         # Handlers own the 401 response, but an unauthenticated probe must not
-        # trigger filesystem work before that gate runs.
+        # trigger filesystem work (or an audit row) before that gate runs.
         if request.get("user") is not None:
+            # Fail closed on a gateway without a piece this route needs: refuse
+            # before the duplicate recovery or the handler touches anything.
+            if lacking := _host.missing_for_route(needs_chat_slots=needs_chat_slots):
+                return _host.unsupported(handler_name, lacking)
             await _ensure_duplicate_recovery()
         return await globals()[handler_name](request)
 

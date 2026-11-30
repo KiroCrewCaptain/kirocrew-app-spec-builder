@@ -1,156 +1,187 @@
 """Every place Spec Builder reaches into the Kiro Crew gateway, in one module.
 
-An external app's Python runs inside the gateway process. Spec Builder needs
-three kinds of host surface:
+An installed app's Python runs inside the gateway process. Spec Builder reaches the
+gateway through two public surfaces and nothing else:
 
 1. **The App Kit context** handed to ``register_routes`` (``ctx``): the data
-   directory, outbound redaction (``ctx.scrub``), the audit log (``ctx.audit``)
-   and the owner gate (``ctx.require_owner``, App Kit level 1). These are public
-   seams. Each is read off the context with ``getattr`` and has a fallback that
-   is never MORE permissive than the host: no scrubber withholds every string,
-   no owner gate refuses every caller, no data directory refuses the operation.
+   directory (``ctx.data_dir``), outbound redaction (``ctx.scrub``), the audit log
+   (``ctx.audit``, with its fail-closed ``record_or_raise``), the owner gate
+   (``ctx.require_owner``), the health report (``ctx.health``), the seam level
+   (``ctx.sdk_level``) and the app's own chat slots (``ctx.chat_slots``, a
+   ``ChatSlotSDK``): a spec's worker is a dashboard chat slot this app opens,
+   restores, sends to, reserves, stops, archives and reads through it, and the
+   execution phase's AutoNudge loop is armed, found and removed through its
+   AutoNudge view.
 
-2. **Gateway functions with no App Kit seam yet.** A spec's worker is a
-   dashboard chat slot: the app creates it, relays turns into it through the
-   host's chat runner, stops it, archives it, and drives the execution phase
-   with an AutoNudge loop. Its ``git`` calls run through the host sandbox, its
-   file reads through the host's no-follow readers, and its git audit trail is
-   a critical (fail-closed) security-event write. None of that has a public
-   seam, so each name is resolved here from the running gateway through
-   :func:`_host_attr` (``importlib``). Names the backend modules bind at import
-   (and tests patch there) are resolved once, when this module is imported,
-   each with a stand-in that refuses; names the built-in imported lazily are
-   resolved when the operation runs (:func:`require`), and a missing one fails
-   that operation. ``PORTING.md`` lists each one with the seam that would
-   replace it, and ``register_routes`` reports what is missing through
-   ``ctx.health``.
+2. **The backend SDK** (``kiro_crew.apps.backend_sdk``), imported here and nowhere
+   else, at App Kit level :data:`REQUIRED_SDK_LEVEL`: the sensitive-path gate, the
+   no-follow read, the descriptor's real path, the atomic write, the no-reparse open
+   and no-replace rename, the exfiltration-URL check, the fence scanner, the
+   platform flag and the sandboxed ``git`` run. Each name is the gateway's own
+   control, by reference, so a check the gateway tightens reaches this app with the
+   wheel.
 
-3. **Runtime objects the gateway already hands every route.** ``request.app``
-   carries the dashboard state under ``"state"`` (slots, sessions, the
-   conversation log). The built-in read it the same way; its shape is
-   feature-detected where it is used.
+``request.app["state"]`` is the one runtime object read off a request, and it is
+handed, unread, to the ``ChatSlotSDK`` methods as their ``state`` argument.
 
-Nothing else in ``backend/`` names a ``kiro_crew`` module
-(``tests/test_no_host_imports.py`` pins that), and this module has no
-``import kiro_crew`` statement: every host name goes through
-:func:`_host_attr`, so a missing one never breaks the load.
+**Fail closed.** The package is feature-detected: an import failure, a level below
+:data:`REQUIRED_SDK_LEVEL` or a missing name is recorded in :data:`HOST_GAPS`, and
+each name gets a stand-in that refuses. :func:`capability_issues` names everything
+this gateway lacks, ``register_routes`` reports it through ``ctx.health``, and every
+route that needs a missing piece refuses with 503 ``host_unsupported``
+(:func:`unsupported`), writing one denial row, rather than running on a weaker path.
+
+``tests/test_no_host_imports.py`` pins that no other backend module names
+``kiro_crew``, and that this one names no module but the backend SDK.
 """
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import logging
-import os
 import sys
-import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType
 from typing import Any, Awaitable, Callable
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 
 APP_NAME = "spec-builder"
 
-#: The App Kit seam level this app is written against: structural route records
-#: and ``ctx.require_owner``.
-REQUIRED_SDK_LEVEL = 1
+#: The gateway's public backend SDK, the only gateway module this app names.
+BACKEND_SDK = "kiro_crew.apps.backend_sdk"
 
+#: The App Kit seam level this app is written against: level 21 adds the backend
+#: SDK's ``open_file_no_reparse``, ``rename_noreplace``,
+#: ``RENAME_NOREPLACE_AVAILABLE`` and ``iter_fence_spans``, and ``ChatSlotSDK``'s
+#: ``open(..., project=, model=)``, its ``sendId`` check and an ``archive`` that keeps
+#: a slot whose turn outlives the cancel registered.
+REQUIRED_SDK_LEVEL = 21
 
-# ── host resolution ─────────────────────────────────────────────────────────
+#: Every backend SDK name this app uses. Pinned by ``tests/test_no_host_imports.py``.
+HOST_NAMES: tuple[str, ...] = (
+    "IS_MACOS",
+    "RENAME_NOREPLACE_AVAILABLE",
+    "atomic_write",
+    "contains_exfiltration_url",
+    "fd_real_path",
+    "is_sensitive_path",
+    "iter_fence_spans",
+    "open_file_no_reparse",
+    "read_bytes_nofollow",
+    "rename_noreplace",
+    "run_sandboxed_async",
+)
 
-
-def _host_attr(module: str, name: str) -> Any | None:
-    """``module.name`` from the running gateway, or ``None`` when it has none.
-
-    The one seam tests replace to model an older or stripped-down gateway.
-    """
-    try:
-        mod = importlib.import_module(module)
-    except Exception:  # noqa: BLE001 - any import failure means "not provided"
-        return None
-    return getattr(mod, name, None)
+#: ``"module.name"`` for every host name that could not be imported, and the backend
+#: SDK's level when it is below :data:`REQUIRED_SDK_LEVEL`.
+HOST_GAPS: list[str] = []
 
 
 class HostCapabilityMissing(RuntimeError):
-    """The gateway does not provide a function this operation requires."""
+    """The gateway does not provide something this operation requires."""
 
 
-def require(module: str, name: str) -> Any:
-    """``module.name`` from the gateway, resolved now; raises when it is missing.
-
-    For the names the built-in imported inside a function body: they are looked
-    up when the operation runs, so a test (or a gateway) that replaces the host
-    attribute is seen, and an operation that cannot get one fails like the
-    built-in's own import would have.
-    """
-    value = _host_attr(module, name)
-    if value is None:
-        raise HostCapabilityMissing(f"the gateway does not provide {module}.{name}")
-    return value
+# ── the backend SDK ─────────────────────────────────────────────────────────
 
 
-#: Every gateway name this backend resolves, by owning module. Pinned by
-#: tests/test_no_host_imports.py and listed, with the seam each needs, in PORTING.md.
-HOST_FUNCTIONS: dict[str, tuple[str, ...]] = {
-    "kiro_crew.atomic_write": ("atomic_write",),
-    "kiro_crew.platform_compat": (
-        "IS_MACOS",
-        "IS_WINDOWS",
-        "RENAME_NOREPLACE_AVAILABLE",
-        "open_file_no_reparse",
-        "rename_noreplace",
-        "strip_extended_length_prefix",
-    ),
-    "kiro_crew.security": ("is_sensitive_path", "scan_exfiltration_urls"),
-    "kiro_crew.messaging.split": ("iter_fence_spans",),
-    "kiro_crew.sel": ("sel",),
-    "kiro_crew.hooks": ("safe_read_file_bytes_nolink",),
-    "kiro_crew.pinned_fs": ("fd_real_path",),
-    "kiro_crew.sandbox": (
-        "create_subprocess_limited",
-        "sandboxed_spawn_argv",
-        "shielded_prepare_off_loop",
-    ),
-    "kiro_crew.constants": ("CHAT_TURN_TIMEOUT",),
-    "kiro_crew.session_lifecycle": ("compaction_in_flight",),
-    "kiro_crew.dashboard.chat_persistence": (
-        "rehydrate_slot_from_history_async",
-        "save_slot_off_loop",
-    ),
-    "kiro_crew.dashboard.chat_utils": ("_history_key_for",),
-    "kiro_crew.dashboard.snapshot_commit": ("close_in_flight",),
-    "kiro_crew.dashboard.session_control": ("containment_meta",),
-    "kiro_crew.dashboard.chat_runner": ("_run_chat", "_start_next_queued_turn"),
-    "kiro_crew.dashboard.turn_dispatch": ("bounded_chat_turn",),
-    "kiro_crew.dashboard.slot_buffers": ("flush_restored_hold",),
-    "kiro_crew.dashboard.chat_delivery": ("normalize_send_id",),
-    "kiro_crew.autonudge": ("AutoNudgeService", "get_instance"),
-    "kiro_crew.autonudge_authz": ("authorize_and_add_nudge",),
-    "kiro_crew.dashboard.handlers": ("api_models",),
-}
+def _load_sdk() -> ModuleType | None:
+    """The backend SDK package at :data:`REQUIRED_SDK_LEVEL`, or ``None``; gaps recorded."""
+    try:
+        mod = importlib.import_module(BACKEND_SDK)
+    except Exception:  # noqa: BLE001 - any import failure means "not provided"
+        HOST_GAPS.append(BACKEND_SDK)
+        return None
+    level = getattr(mod, "SDK_LEVEL", None)
+    if not isinstance(level, int) or isinstance(level, bool) or level < REQUIRED_SDK_LEVEL:
+        # A name an older host spells the same way may not be the control this
+        # backend was written against, so the whole package counts as absent.
+        HOST_GAPS.append(f"{BACKEND_SDK} at App Kit level {REQUIRED_SDK_LEVEL} (it has {level!r})")
+        return None
+    for name in HOST_NAMES:
+        try:
+            present = hasattr(mod, name)
+        except Exception:  # noqa: BLE001 - a name whose binding fails is not provided
+            present = False
+        if not present:
+            HOST_GAPS.append(f"{BACKEND_SDK}.{name}")
+    return mod
 
-#: The names without which no spec can be planned or built at all; a gateway that
-#: lacks one gets the app marked degraded with the reason (``capability_issues``).
-_CORE_NAMES: tuple[tuple[str, str], ...] = (
-    ("kiro_crew.dashboard.chat_runner", "_run_chat"),
-    ("kiro_crew.dashboard.chat_utils", "_history_key_for"),
-    ("kiro_crew.dashboard.chat_persistence", "save_slot_off_loop"),
-    ("kiro_crew.dashboard.chat_persistence", "rehydrate_slot_from_history_async"),
-    ("kiro_crew.dashboard.session_control", "containment_meta"),
-    ("kiro_crew.session_lifecycle", "compaction_in_flight"),
-    ("kiro_crew.autonudge", "get_instance"),
-    ("kiro_crew.autonudge_authz", "authorize_and_add_nudge"),
-    ("kiro_crew.sandbox", "sandboxed_spawn_argv"),
-    ("kiro_crew.sandbox", "create_subprocess_limited"),
-    ("kiro_crew.sandbox", "shielded_prepare_off_loop"),
-    ("kiro_crew.sel", "sel"),
-    ("kiro_crew.hooks", "safe_read_file_bytes_nolink"),
-    ("kiro_crew.pinned_fs", "fd_real_path"),
-    ("kiro_crew.security", "is_sensitive_path"),
-    ("kiro_crew.security", "scan_exfiltration_urls"),
+
+_SDK = _load_sdk()
+
+
+def _sdk_name(name: str, stand_in: Any) -> Any:
+    """The backend SDK's *name*, or *stand_in* when this gateway does not provide it."""
+    if _SDK is None or f"{BACKEND_SDK}.{name}" in HOST_GAPS:
+        return stand_in
+    return getattr(_SDK, name)
+
+
+def missing() -> list[str]:
+    """The backend SDK names this process could not import, sorted."""
+    return sorted(HOST_GAPS)
+
+
+def _refuse(name: str) -> Callable[..., Any]:
+    def _refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise HostCapabilityMissing(f"this Kiro Crew does not provide {BACKEND_SDK}.{name}")
+
+    _refused.__name__ = f"_no_{name}"
+    return _refused
+
+
+async def _no_run_sandboxed_async(*_args: Any, **_kwargs: Any) -> Any:
+    raise HostCapabilityMissing(f"this Kiro Crew does not provide {BACKEND_SDK}.run_sandboxed_async")
+
+
+def _always_sensitive(_path: str) -> bool:
+    """Stand-in: every path is sensitive when the gateway cannot say."""
+    return True
+
+
+def _no_real_path(_fd: int) -> None:
+    """Stand-in: no descriptor's real path is known, so every pinned check refuses."""
+    return None
+
+
+def _no_read(*_args: Any, **_kwargs: Any) -> None:
+    """Stand-in: nothing is read without the gateway's no-follow reader."""
+    return None
+
+
+def _no_open_no_reparse(*_args: Any, **_kwargs: Any) -> int:
+    raise OSError("opening a file without following a link is not available on this gateway")
+
+
+def _no_rename_noreplace(*_args: Any, **_kwargs: Any) -> None:
+    raise NotImplementedError("rename without replace is not available on this gateway")
+
+
+#: The Darwin case-fold of the turn-lock keys. Without the SDK the flag is read from
+#: the interpreter; folding a key only serializes more.
+IS_MACOS: bool = bool(_sdk_name("IS_MACOS", sys.platform == "darwin"))
+#: Whether the atomic no-replace rename exists here; ``False`` refuses a duplicate.
+RENAME_NOREPLACE_AVAILABLE: bool = bool(_sdk_name("RENAME_NOREPLACE_AVAILABLE", False))
+atomic_write: Callable[..., Any] = _sdk_name("atomic_write", _refuse("atomic_write"))
+#: ``True`` refuses: every path is sensitive without the gateway's gate.
+is_sensitive_path: Callable[[str], bool] = _sdk_name("is_sensitive_path", _always_sensitive)
+#: ``None`` refuses: no document is served without the gateway's no-follow reader.
+read_bytes_nofollow: Callable[..., bytes | None] = _sdk_name("read_bytes_nofollow", _no_read)
+#: ``None`` refuses: every descriptor-pinned check fails without it.
+fd_real_path: Callable[[int], str | None] = _sdk_name("fd_real_path", _no_real_path)
+open_file_no_reparse: Callable[..., int] = _sdk_name("open_file_no_reparse", _no_open_no_reparse)
+rename_noreplace: Callable[..., None] = _sdk_name("rename_noreplace", _no_rename_noreplace)
+#: ``None`` without it: a long ``tasks.md`` then reads as code, so no task is offered.
+iter_fence_spans: Callable[[str], Any] | None = _sdk_name("iter_fence_spans", None)
+#: Every ``git`` child, sandboxed at the standard tier and killed on a cancel.
+run_sandboxed_async: Callable[..., Awaitable[Any]] = _sdk_name(
+    "run_sandboxed_async", _no_run_sandboxed_async
+)
+contains_exfiltration_url: Callable[[str], bool] = _sdk_name(
+    "contains_exfiltration_url", _refuse("contains_exfiltration_url")
 )
 
 
@@ -161,8 +192,8 @@ _CORE_NAMES: tuple[tuple[str, str], ...] = (
 class Route:
     """One ``hooks.routes`` record, accepted structurally by the gateway.
 
-    A level-1 ``RouteRegistry`` takes any record with a str ``method``, a str
-    ``path`` (relative to ``/api/apps/spec-builder``) and a callable
+    A ``RouteRegistry`` takes any record with a str ``method``, a str ``path``
+    (relative to ``/api/apps/spec-builder``) and a callable
     ``handler(request, ctx)``.
     """
 
@@ -186,10 +217,10 @@ _ctx_lock = threading.Lock()
 def bind(ctx: Any) -> None:
     """Remember the context the gateway handed to ``register_routes``.
 
-    Redaction, auditing and the data home are reached from code no request
-    passes through (index helpers, the AutoNudge fire callback), so the context
-    is held here. A later context replaces an earlier one: an update or a
-    re-enable hands a fresh one.
+    Redaction, auditing, the chat slots and the data home are reached from code no
+    request passes through (index helpers, the AutoNudge lookups), so the context is
+    held here. A later context replaces an earlier one: an update or a re-enable hands
+    a fresh one.
     """
     global _ctx
     with _ctx_lock:
@@ -212,15 +243,12 @@ def bound() -> Any | None:
 def config_dir() -> Path:
     """The Kiro Crew data home, read off the bound context's data directory.
 
-    The built-in resolved it with the host's ``config_dir()`` and kept its state
-    under ``<data home>/workspace/spec-builder`` and its decision record under
-    ``<data home>/trust/spec-builder-decisions.json``, and read the dashboard's
-    ``<data home>/recent_projects.json``. Those locations are kept, so an
-    existing user's specs, settings and recorded answers are found where they
-    are; on a host that fences ``agentReadOnlyDirs`` the decision record moves, once,
-    into the data directory's ``trust/`` (``decisions._decisions_path``). The gateway hands an app ``ctx.data_dir = <data home>/apps/<app>/data``;
-    a context whose data directory does not have that shape is refused, never
-    resolved to some other directory.
+    The built-in kept its state under ``<data home>/workspace/spec-builder``; that
+    location is kept, so an existing user's specs and settings are found where they
+    are. The decision record is in the data directory's ``trust/``
+    (``decisions._decisions_path``). The gateway hands an app
+    ``ctx.data_dir = <data home>/apps/<app>/data``; a context whose data directory
+    does not have that shape is refused, never resolved to some other directory.
     """
     ctx = bound()
     data_dir = getattr(ctx, "data_dir", None)
@@ -232,15 +260,15 @@ def config_dir() -> Path:
     return path.parent.parent.parent
 
 
-# ── public seams ────────────────────────────────────────────────────────────
+# ── context seams ───────────────────────────────────────────────────────────
 
 
 def scrub_text(text: str) -> str | None:
     """*text* through the host's outbound redaction, or ``None`` when it cannot be.
 
-    ``ctx.scrub.outbound`` runs the gateway's credential and exfiltration-URL
-    passes and its active policy. No context, no scrubber, a scrubber that raises
-    or that returns no text: ``None``, and the caller withholds the text.
+    ``ctx.scrub.outbound`` runs the gateway's credential pass and its active policy.
+    No context, no scrubber, a scrubber that raises or that returns no text:
+    ``None``, and the caller withholds the text.
     """
     scrubber = getattr(bound(), "scrub", None)
     outbound = getattr(scrubber, "outbound", None)
@@ -260,37 +288,46 @@ def exfil_flagged(text: str) -> bool:
 
     A gateway that masks only credential values leaves a data-carrying URL as
     written, so a refusal that compares the scrubbed text with its input would pass
-    one; the gateway's own scan (``kiro_crew.security.scan_exfiltration_urls``)
-    decides it too. An older gateway's scrubber rewrites such a URL, so the
-    comparison already refuses it there. Fails closed: a gateway without the scan,
-    or a scan that raises, flags the text.
+    one; the backend SDK's ``contains_exfiltration_url`` decides it too. Fails closed:
+    a scan that raises (the edition's exempt hosts could not be read, or the SDK is
+    missing) flags the text.
     """
-    scan = _host_attr("kiro_crew.security", "scan_exfiltration_urls")
-    if not callable(scan):
-        return True
     try:
-        return bool(scan(text))
+        return bool(contains_exfiltration_url(text))
     except Exception:  # noqa: BLE001 - fail closed: refuse, never pass unscanned
         logger.warning("spec-builder: the exfil scan failed; refused")
         return True
 
 
-def scrubber_available() -> bool:
-    """Whether a bound context carries a callable outbound scrubber."""
-    return callable(getattr(getattr(bound(), "scrub", None), "outbound", None))
-
-
-def audit(operation: str, outcome: str, resources: str = "") -> None:
-    """One audit row through ``ctx.audit`` (best-effort, as the built-in's was)."""
+def audit(operation: str, outcome: str, resources: str = "", *, error: str = "") -> None:
+    """One audit row through ``ctx.audit.record`` (best-effort, as the built-in's was)."""
     sink = getattr(bound(), "audit", None)
     record = getattr(sink, "record", None)
     if not callable(record):
         logger.debug("spec-builder: no audit sink for %s", operation)
         return
     try:
-        record(operation, outcome, resources=resources)
+        if error:
+            record(operation, outcome, resources=resources, error=error)
+        else:
+            record(operation, outcome, resources=resources)
     except Exception:  # noqa: BLE001 - auditing must not break the operation
         logger.debug("SEL audit failed for %s", operation, exc_info=True)
+
+
+def audit_or_raise(operation: str, outcome: str, resources: str = "") -> None:
+    """One audit row through ``ctx.audit.record_or_raise``, or raise. BLOCKING.
+
+    The row ``record`` writes (``app:spec-builder``, ``spec-builder.<operation>``,
+    an ``api_access`` row), written synchronously with the log's ``critical`` flag,
+    so a row that did not land raises and the caller refuses the action it gates.
+    A context without the fail-closed writer raises :class:`HostCapabilityMissing`.
+    """
+    sink = getattr(bound(), "audit", None)
+    record_or_raise = getattr(sink, "record_or_raise", None)
+    if not callable(record_or_raise):
+        raise HostCapabilityMissing("the gateway's audit seam has no fail-closed writer")
+    record_or_raise(operation, outcome, resources=resources)
 
 
 def _owner_denied() -> Any:
@@ -305,256 +342,99 @@ def _owner_denied() -> Any:
 async def require_owner(request: Any, operation: str) -> Any | None:
     """``None`` when the caller is the dashboard owner, else the refusal to return.
 
-    *operation* is bare (``"execute"``): the host prefixes the app's own name when
-    it audits a denial. A gateway without the level-1 seam refuses everyone.
+    *operation* is bare (``"execute"``): the host prefixes the app's own name when it
+    audits a denial. A context without the gate refuses everyone, the owner included,
+    with the host gate's own response, and writes the one denial row the host's gate
+    would have written for that operation.
     """
-    ctx = bound()
-    gate = getattr(ctx, "require_owner", None)
-    if sdk_level(ctx) < 1 or not callable(gate):
+    gate = getattr(bound(), "require_owner", None)
+    if not callable(gate):
+        audit(operation, "denied", "owner_gate_unavailable")
         return _owner_denied()
     return await gate(request, operation)
 
 
 def chat_slots(ctx: Any | None = None) -> Any | None:
-    """``ctx.chat_slots`` (an App Kit level-7 seam) when the context carries it, else ``None``.
+    """``ctx.chat_slots`` when the context carries one, else ``None``.
 
-    The public seam for this app's own chat slots: open and restore a spec's
-    worker, start or queue its turns, reserve, stop and archive it, read its
-    transcript, and arm, find and remove its AutoNudge loops. A gateway that has
-    it hands it to a manifest that declares ``permissions.chatSlots``. On an older
-    gateway this answers ``None`` and the backend reaches the same functions by
-    name (``HOST_FUNCTIONS``), as the built-in did. *ctx* defaults to the bound
+    The public seam for this app's own chat slots. The gateway hands it to a
+    manifest that declares ``permissions.chatSlots``. *ctx* defaults to the bound
     context.
     """
     seam = getattr(bound() if ctx is None else ctx, "chat_slots", None)
     return seam if callable(getattr(seam, "send", None)) else None
 
 
-#: Gateway names that prove a seam is present where the level cannot: every seam of
-#: one batch shares a level, and a nightly reports it before each of them has merged.
-#: Probes, not functions this backend calls, so the pinned test host need not have them.
-SEAM_PROBES: dict[str, tuple[str, ...]] = {
-    "kiro_crew.apps.agent_readonly_dirs": ("MANIFEST_KEY",),
-}
+def require_chat_slots() -> Any:
+    """``ctx.chat_slots`` from the bound context, or :class:`HostCapabilityMissing`."""
+    seam = chat_slots()
+    if seam is None:
+        raise HostCapabilityMissing("the gateway provides no ctx.chat_slots")
+    return seam
 
 
-def readonly_dirs_seam() -> bool:
-    """Whether the gateway fences a manifest's ``agentReadOnlyDirs`` (an App Kit level-7 seam).
-
-    A host reporting level 7 can still ignore the key, because level 7 is shared by
-    several seams that merge separately. The seam's own module, naming that key, is
-    the proof.
-    """
-    key = _host_attr("kiro_crew.apps.agent_readonly_dirs", "MANIFEST_KEY")
-    return key == "agentReadOnlyDirs"
+# ── what this gateway lacks ─────────────────────────────────────────────────
 
 
-#: The gateway names ``ctx.chat_slots`` stands in for: on a gateway with the seam,
-#: one of these moving does not stop a spec.
-_SLOT_SEAM_NAMES: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("kiro_crew.dashboard.chat_runner", "_run_chat"),
-        ("kiro_crew.dashboard.chat_utils", "_history_key_for"),
-        ("kiro_crew.dashboard.chat_persistence", "save_slot_off_loop"),
-        ("kiro_crew.dashboard.chat_persistence", "rehydrate_slot_from_history_async"),
-        ("kiro_crew.dashboard.session_control", "containment_meta"),
-        ("kiro_crew.session_lifecycle", "compaction_in_flight"),
-        ("kiro_crew.autonudge", "get_instance"),
-        ("kiro_crew.autonudge_authz", "authorize_and_add_nudge"),
-    }
-)
+def _sdk_issue() -> str:
+    return (
+        "the backend SDK Spec Builder needs is missing ("
+        + ", ".join(missing())
+        + "): no spec can be listed, planned or built"
+    )
 
 
 def capability_issues(ctx: Any) -> list[str]:
     """What this gateway lacks, as the sentences ``ctx.health`` reports."""
     issues: list[str] = []
+    if HOST_GAPS:
+        issues.append(_sdk_issue())
     if sdk_level(ctx) < REQUIRED_SDK_LEVEL:
         issues.append(
             f"App Kit level {REQUIRED_SDK_LEVEL} is required (this gateway reports "
-            f"{sdk_level(ctx)}): the execute and stop controls refuse every caller"
+            f"{sdk_level(ctx)}): no spec can be listed, planned or built"
         )
+    if chat_slots(ctx) is None:
+        issues.append("no ctx.chat_slots: no spec's worker can be opened, sent to or stopped")
     if not callable(getattr(getattr(ctx, "scrub", None), "outbound", None)):
         issues.append("no outbound scrubber: every document and transcript is withheld")
-    seamed = _SLOT_SEAM_NAMES if chat_slots(ctx) is not None else frozenset()
-    missing = [
-        f"{m}.{n}" for m, n in _CORE_NAMES if (m, n) not in seamed and _host_attr(m, n) is None
-    ]
-    if missing:
-        issues.append("gateway functions missing: " + ", ".join(missing))
+    if not callable(getattr(ctx, "require_owner", None)):
+        issues.append("no owner gate: the execute and stop controls refuse every caller")
     return issues
 
 
-# ── gateway functions bound at import, each with a refusing stand-in ─────────
+def missing_for_route(*, needs_chat_slots: bool) -> list[str]:
+    """The pieces a route cannot run without that the bound context lacks.
 
-
-def _resolve(module: str, name: str, fallback: Any) -> Any:
-    value = _host_attr(module, name)
-    return fallback if value is None else value
-
-
-def _no_atomic_write(path: Any, data: Any, *args: Any, **kwargs: Any) -> None:
-    """Stand-in that writes the same way the host does: temp file, fsync, replace.
-
-    The host's ``atomic_write`` is a plain durability helper with no policy; on a
-    gateway that moved it, this keeps a torn write from turning the index or the
-    decision record into invalid JSON.
+    Every route needs the backend SDK and the App Kit level; a route that reads or
+    acts on a spec's worker needs ``ctx.chat_slots`` too. The scrubber and the owner
+    gate are not listed: without them a route still runs and withholds its text or
+    refuses its caller, which is the stricter answer.
     """
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    ctx = bound()
+    out: list[str] = []
+    if HOST_GAPS:
+        out.append("the backend SDK")
+    if sdk_level(ctx) < REQUIRED_SDK_LEVEL:
+        out.append(f"App Kit level {REQUIRED_SDK_LEVEL}")
+    if needs_chat_slots and chat_slots(ctx) is None:
+        out.append("app chat slots")
+    return out
 
 
-atomic_write: Callable[..., Any] = _resolve(
-    "kiro_crew.atomic_write", "atomic_write", _no_atomic_write
-)
+def unsupported(route: str, lacking: list[str]) -> Any:
+    """The refusal for a route this gateway cannot serve, with its one denial row."""
+    from aiohttp import web
 
-
-def _no_rename_noreplace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
-    raise OSError("rename without replace is not available on this gateway")
-
-
-def _plain_path(path: str) -> str:
-    """Stand-in for the host's Windows ``\\\\?\\`` prefix stripper."""
-    if isinstance(path, str) and path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if isinstance(path, str) and path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
-
-
-#: The ``platform_compat`` names this backend reads. A gateway without one gets
-#: the stand-in: the platform flags from ``sys.platform``, and no no-replace
-#: rename (so duplicating a spec refuses, as on a platform that lacks one).
-platform_compat = SimpleNamespace(
-    IS_MACOS=_resolve("kiro_crew.platform_compat", "IS_MACOS", sys.platform == "darwin"),
-    IS_WINDOWS=_resolve("kiro_crew.platform_compat", "IS_WINDOWS", os.name == "nt"),
-)
-RENAME_NOREPLACE_AVAILABLE: bool = bool(
-    _resolve("kiro_crew.platform_compat", "RENAME_NOREPLACE_AVAILABLE", False)
-)
-rename_noreplace: Callable[..., Any] = _resolve(
-    "kiro_crew.platform_compat", "rename_noreplace", _no_rename_noreplace
-)
-strip_extended_length_prefix: Callable[[str], str] = _resolve(
-    "kiro_crew.platform_compat", "strip_extended_length_prefix", _plain_path
-)
-
-
-def _no_open_no_reparse(path: Any, *args: Any, **kwargs: Any) -> int:
-    raise OSError("opening a file without following a link is not available on this gateway")
-
-
-#: Opens a regular file for reading, refusing a link at its final name. A gateway
-#: without it refuses the open, so nothing is read through a link.
-open_file_no_reparse: Callable[..., int] = _resolve(
-    "kiro_crew.platform_compat", "open_file_no_reparse", _no_open_no_reparse
-)
-
-
-def _always_sensitive(path: str) -> bool:
-    """Fail closed when path sensitivity cannot be determined."""
-    return True
-
-
-#: ``None`` when the gateway has no sensitive-path predicate: callers then
-#: refuse every path (``parsers.is_sensitive_path``).
-host_is_sensitive_path: Callable[[str], bool] | None = _host_attr(
-    "kiro_crew.security", "is_sensitive_path"
-)
-
-#: ``None`` when missing: the long-``tasks.md`` fence scan then treats the whole
-#: file as code (no task is addressable), never as prose.
-iter_fence_spans: Callable[[str], Any] | None = _host_attr(
-    "kiro_crew.messaging.split", "iter_fence_spans"
-)
-
-#: The security event log, for the CRITICAL git tool-invocation record. ``None``
-#: when missing, and then no git command runs (``repository._audit_tool``).
-sel: Callable[[], Any] | None = _host_attr("kiro_crew.sel", "sel")
-
-#: No-follow file reads and the descriptor's real path. ``None`` when missing,
-#: and the readers that need them then serve nothing.
-safe_read_file_bytes_nolink: Callable[..., Any] | None = _host_attr(
-    "kiro_crew.hooks", "safe_read_file_bytes_nolink"
-)
-fd_real_path: Callable[[int], Any] | None = _host_attr("kiro_crew.pinned_fs", "fd_real_path")
-
-#: The sandboxed spawn every git child goes through. ``None`` when missing, and
-#: then no git command runs.
-create_subprocess_limited: Callable[..., Any] | None = _host_attr(
-    "kiro_crew.sandbox", "create_subprocess_limited"
-)
-sandboxed_spawn_argv: Callable[..., Any] | None = _host_attr(
-    "kiro_crew.sandbox", "sandboxed_spawn_argv"
-)
-shielded_prepare_off_loop: Callable[..., Any] | None = _host_attr(
-    "kiro_crew.sandbox", "shielded_prepare_off_loop"
-)
-
-
-def _no_send_id(value: object) -> None:
-    """Stand-in: with no host check, a client send id is treated as absent (an old client)."""
-    return None
-
-
-#: The host's check of a client send-correlation id (shape, then no credential in
-#: it). Without it the id is dropped, never stored unchecked.
-normalize_send_id: Callable[[object], str | None] = _resolve(
-    "kiro_crew.dashboard.chat_delivery", "normalize_send_id", _no_send_id
-)
-
-#: The host's chat-turn ceiling, for a gateway without ``bounded_chat_turn``.
-CHAT_TURN_TIMEOUT = _resolve("kiro_crew.constants", "CHAT_TURN_TIMEOUT", 1800)
-
-
-async def _no_rehydrate(state: Any, slot_key: str, **kwargs: Any) -> Any:
-    raise HostCapabilityMissing("the gateway cannot restore a chat transcript")
-
-
-rehydrate_slot_from_history_async: Callable[..., Awaitable[Any]] = _resolve(
-    "kiro_crew.dashboard.chat_persistence", "rehydrate_slot_from_history_async", _no_rehydrate
-)
-
-
-def _compaction_unknown(sessions: Any, session_key: str) -> bool:
-    """Stand-in: report a compaction, so Stop skips the cooperative stop request
-    and relies on cancelling the worker task, which it always does."""
-    return True
-
-
-compaction_in_flight: Callable[[Any, str], bool] = _resolve(
-    "kiro_crew.session_lifecycle", "compaction_in_flight", _compaction_unknown
-)
-
-
-def _no_close_registry(state: Any, name: str, slot: Any) -> Any:
-    """Stand-in: register nothing. A tag deleted while the slot is popped can then
-    come back with a put-back slot, as on a gateway that has no registry at all."""
-    return contextlib.nullcontext()
-
-
-#: The host's registry of slots held out of ``state._slots`` that may be put back.
-#: A tag or folder delete strips the slots in it as it strips the live ones.
-close_in_flight: Callable[[Any, str, Any], Any] = _resolve(
-    "kiro_crew.dashboard.snapshot_commit", "close_in_flight", _no_close_registry
-)
-
-#: AutoNudge, for the execution loop. ``None`` when missing: Start build refuses.
-AutoNudgeService: Any | None = _host_attr("kiro_crew.autonudge", "AutoNudgeService")
-autonudge_instance: Callable[[], Any] | None = _host_attr("kiro_crew.autonudge", "get_instance")
-authorize_and_add_nudge: Callable[..., Any] | None = _host_attr(
-    "kiro_crew.autonudge_authz", "authorize_and_add_nudge"
-)
+    audit("host_unsupported", "denied", f"{route}: lacks {', '.join(lacking)}")
+    return web.json_response(
+        {
+            "code": "host_unsupported",
+            "error": (
+                "This Kiro Crew cannot run Spec Builder: it lacks "
+                + ", ".join(lacking)
+                + ". Update Kiro Crew."
+            ),
+        },
+        status=503,
+    )

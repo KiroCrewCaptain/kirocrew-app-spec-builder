@@ -184,6 +184,29 @@ class TestTheManifest(unittest.TestCase):
                 self.assertEqual(manifest.get(key), builtin.get(key))
         self.assertEqual(manifest["platform"], builtin["platform"])
 
+    def test_the_page_reads_two_host_lists_by_exact_entry(self) -> None:
+        """The settings dialog's model list and the folder picker's recent projects are
+        the host's own ``GET /api/models`` and ``GET /api/recent-projects``, read by the
+        page through its scoped client. Each is declared as an exact entry, so nothing
+        below either path is granted, and the wheel copy declares the same two, so
+        adoption carries them as no widening. No entry has a ``*`` before its last
+        segment (an App Kit level the app does not require)."""
+        api = _manifest()["permissions"]["api"]
+        self.assertEqual(
+            api,
+            [
+                "/api/apps/spec-builder",
+                "/api/apps/spec-builder/*",
+                "/api/chat",
+                "/api/chat/*",
+                "=/api/models",
+                "=/api/recent-projects",
+            ],
+        )
+        for entry in api:
+            with self.subTest(entry=entry):
+                self.assertNotIn("*", entry.rsplit("/", 1)[0])
+
     def test_the_version_never_falls_below_the_builtins(self) -> None:
         """A fix released here bumps the patch so the update badge shows; adoption
         pins this exact version, so a re-pin carries the wheel copy to it as well."""

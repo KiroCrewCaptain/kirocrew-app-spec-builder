@@ -14,7 +14,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .._host import platform_compat
+from .._host import IS_MACOS
 from ..parsers import _decision_key, _owns_slot_key, _same_spec_dir
 from ..repository import (
     _INDEX_LOCK,
@@ -23,6 +23,7 @@ from ..repository import (
     _slot_key,
     _unindexed_observed_slot_keys,
 )
+from ..runtime import _live_slot
 from .execution_state import _exec_loop_active_for_slot
 
 #: One asyncio lock per spec, held across "is a turn running? -> claim pending ->
@@ -49,7 +50,7 @@ _TURN_LOCKS: dict[str, tuple[Any, asyncio.Lock]] = {}
 #: case-insensitive-by-default filesystem ``normcase`` leaves untouched (it is a
 #: no-op on POSIX), so it needs the extra fold. Stated because the obvious
 #: "Windows is case-insensitive too" patch double-folds for no gain.
-_CASE_FOLD_TURN_KEYS = platform_compat.IS_MACOS
+_CASE_FOLD_TURN_KEYS = IS_MACOS
 
 
 def _turn_key(spec_dir: str) -> str:
@@ -195,13 +196,14 @@ def _busy_alias(state: Any, aliases: dict[str | None, str]) -> str:
     function derives nothing and touches no file. Keeping derivation out of here is the
     point: the by-name ``_exec_loop_active`` would re-derive a key per call, and one
     resolver, off the loop, is what makes every alias key validated the same way.
+    The slots are read through the chat slot seam, which answers only this app's own.
     """
     if state is None:
         return ""
     for slot_key, other in aliases.items():
         if slot_key is None:
             return other
-        slot = state.get_slot(slot_key) if hasattr(state, "get_slot") else None
+        slot = _live_slot(state, slot_key)
         if slot is not None and getattr(slot, "running", False):
             return other
         if _exec_loop_active_for_slot(slot_key):
@@ -217,7 +219,7 @@ def _busy_observed_directory_slot(state: Any, dir_key: str, own_slot_key: str) -
     for slot_key in observed_keys:
         if slot_key == own_slot_key:
             continue
-        slot = state.get_slot(slot_key) if hasattr(state, "get_slot") else None
+        slot = _live_slot(state, slot_key)
         slot_task = getattr(slot, "task", None) if slot is not None else None
         if (
             bool(getattr(slot, "running", False))
@@ -238,7 +240,7 @@ def _alias_turn_snapshot(
     for slot_key in aliases:
         if slot_key is None:
             continue
-        alias_slot = state.get_slot(slot_key) if hasattr(state, "get_slot") else None
+        alias_slot = _live_slot(state, slot_key)
         out[slot_key] = (
             alias_slot,
             getattr(alias_slot, "task", None),
@@ -263,7 +265,7 @@ def _alias_turn_started_since(
     for slot_key in aliases:
         if slot_key is None:
             return True
-        alias_slot = state.get_slot(slot_key) if hasattr(state, "get_slot") else None
+        alias_slot = _live_slot(state, slot_key)
         prior = snapshot.get(slot_key)
         if prior is None:
             if alias_slot is not None and (
@@ -325,5 +327,5 @@ def _agent_is_writing(request: web.Request, name: str) -> bool:
     state = request.app.get("state")
     if state is None:
         return False
-    slot = state.get_slot(_slot_key(name))
+    slot = _live_slot(state, _slot_key(name))
     return _slot_is_writing(slot)

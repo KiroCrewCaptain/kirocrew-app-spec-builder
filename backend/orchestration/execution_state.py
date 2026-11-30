@@ -17,12 +17,10 @@ from typing import Any
 
 from .. import repository as _repository
 from ..decisions import _CLAIM_TAKEN
-from .. import _host
 from ..parsers import _SLOT_KEY_RE, _decision_key, _known_status, _owns_slot_key
 from ..repository import (
     _DELETING,
     _DUPLICATING,
-    APP_NAME,
     _aload_index,
     _audit,
     _forget_observed_slot_identity,
@@ -32,12 +30,7 @@ from ..repository import (
     _unindexed_observed_slot_keys,
 )
 from ..repository_sentinel import _write_stop_sentinel_for_spec
-from ..runtime import _UNPINNED, _halt_active_turn, _teardown_worker_slot
-
-# ``None`` on a gateway without AutoNudge (see ``_host``): Start build then refuses.
-_AutoNudgeService = _host.AutoNudgeService
-_autonudge_instance = _host.autonudge_instance
-authorize_and_add_nudge = _host.authorize_and_add_nudge
+from ..runtime import _UNPINNED, _halt_active_turn, _live_slot, _slots, _teardown_worker_slot
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 
@@ -53,14 +46,11 @@ _ORPHAN_QUIESCE_TIMEOUT_SECS = 2.0
 def _nudge_service() -> Any | None:
     """The AutoNudge loops this app reads, or ``None`` when AutoNudge is not running.
 
-    On a gateway with ``ctx.chat_slots`` (an App Kit level-7 seam) it is the seam's view,
-    which holds only the loops on this app's own slots; on an older one it is the
-    gateway's service, resolved by name. Both answer ``get_by_slot``, ``list_all``
-    and ``remove`` the same way.
+    The chat slot seam's view (``ctx.chat_slots.nudges()``), which holds only the
+    loops on this app's own live slots and answers ``get_by_slot``, ``list_all`` and
+    ``remove``; acting on any other loop raises there.
     """
-    if (slots := _host.chat_slots()) is not None:
-        return slots.nudges()
-    return _autonudge_instance() if _autonudge_instance is not None else None
+    return _slots().nudges()
 
 
 def _exec_loop_id_for_slot(slot_key: str) -> str | None:
@@ -159,18 +149,52 @@ def _matching_execution_loops(
 
 
 async def _remove_orphaned_executions(state: Any) -> set[str]:
-    """Archive endpoint-less workers in one service-owned store transaction."""
-    if (slots := _host.chat_slots()) is not None:
-        async with slots.nudge_maintenance() as service:
-            return await _remove_orphaned_executions_with_service(state, service)
-    if _AutoNudgeService is None:
-        raise RuntimeError("AutoNudge service unavailable during orphan cleanup")
-    async with _AutoNudgeService.maintenance_service() as service:
-        return await _remove_orphaned_executions_with_service(state, service)
+    """Archive endpoint-less workers in one service-owned store transaction.
+
+    Inside the seam's maintenance view (``ctx.chat_slots.nudge_maintenance``), which
+    is serialized with AutoNudge startup and its peers and sees this app's durable
+    loops, including those on a slot that is not live (owned by its saved
+    transcript), while no timer can fire.
+    """
+    slots = _slots()
+    held_back: list[str] = []
+    async with slots.nudge_maintenance(state) as service:
+        orphaned = await _remove_orphaned_executions_with_service(
+            state, service, held_back=held_back
+        )
+    if held_back:
+        # The view judged each loop's owner once, on entry, while its worker was
+        # still live; archived inside that block, the worker's loop no longer read
+        # as this app's there. A fresh view reads the owner off the archived
+        # transcript. Each loop stayed persistently deactivated in between, so no
+        # timer fired, and it is still the recovery marker should this removal fail.
+        async with slots.nudge_maintenance(state) as service:
+            for loop_id in held_back:
+                await service.remove(loop_id)
+        await _settle_removed_orphans(orphaned)
+    return orphaned
 
 
-async def _remove_orphaned_executions_with_service(state: Any, service: Any) -> set[str]:
-    """Archive orphan workers while startup and peer maintenance are excluded."""
+async def _settle_removed_orphans(orphaned: set[str]) -> None:
+    """End the creations whose orphaned workers and loops were just removed.
+
+    This app-owned recovery is the authoritative end of those creations. A
+    same-name Create must be able to mint its new K2 identity instead of being
+    pinned back to a K1 worker that was just archived.
+    """
+    await _aload_index()
+    _forget_observed_slot_identity("", *(orphaned & _unindexed_observed_slot_keys()))
+
+
+async def _remove_orphaned_executions_with_service(
+    state: Any, service: Any, *, held_back: list[str] | None = None
+) -> set[str]:
+    """Archive orphan workers while startup and peer maintenance are excluded.
+
+    A loop the view refuses to remove once its worker is archived goes on
+    *held_back* when the caller passes one, and the caller removes it (and settles
+    the creations) in a fresh view; without one the refusal propagates.
+    """
     orphaned_loops = _matching_execution_loops("", "", set(), include_orphans=True, service=service)
     orphaned = set(orphaned_loops) | _unindexed_observed_slot_keys()
     if not orphaned:
@@ -191,12 +215,11 @@ async def _remove_orphaned_executions_with_service(state: Any, service: Any) -> 
         if not quiesced:
             raise RuntimeError("orphaned loop disappeared during cleanup")
 
+    # Only this app's own slots: the seam answers no other, so a slot someone else
+    # opened under one of these keys is never archived here.
     captured_slots: dict[str, Any] = {}
     for slot_key in orphaned:
-        slot = state.get_slot(slot_key)
-        if slot is not None and getattr(slot, "_app", None) != APP_NAME:
-            raise RuntimeError("orphaned slot is no longer owned by Spec Builder")
-        captured_slots[slot_key] = slot
+        captured_slots[slot_key] = _live_slot(state, slot_key)
 
     for slot_key, slot in captured_slots.items():
         if slot is None:
@@ -218,28 +241,28 @@ async def _remove_orphaned_executions_with_service(state: Any, service: Any) -> 
         )
         if captured_task is not None and not captured_task.done():
             # The bounded teardown can time out on a provider that suppresses
-            # cancellation. Keep the slot addressable for another recovery
-            # attempt and refuse Create while that task can still edit files.
-            # Only onto a free key: a slot minted under it since the pop stays.
-            try:
-                if state._slots.get(slot_key) is None:
-                    state._slots[slot_key] = slot
-            except Exception:
-                logger.warning("could not restore a still-running orphan slot %s", slot_key)
+            # cancellation. The seam's archive then leaves the slot registered,
+            # open and untouched by any close (and answers False), so it stays
+            # addressable for another recovery attempt; refuse Create while that
+            # task can still edit files.
             raise RuntimeError("orphaned worker is still running")
-        if not archived or state.get_slot(slot_key) is not None:
+        if not archived or _live_slot(state, slot_key) is not None:
             raise RuntimeError("orphaned worker could not be archived")
 
     # Removal comes last.  Until every worker is archived, the inactive loop is
     # the restart-durable recovery marker that makes a retry find this creation.
     for loop_id in orphaned_loops.values():
-        await service.remove(loop_id)
-
-    # This app-owned recovery is the authoritative end of those creations. A
-    # same-name Create must be able to mint its new K2 identity instead of being
-    # pinned back to a K1 worker that was just archived.
-    await _aload_index()
-    _forget_observed_slot_identity("", *(orphaned & _unindexed_observed_slot_keys()))
+        try:
+            await service.remove(loop_id)
+        except PermissionError:
+            # The view answered this loop's owner from the worker it saw live on
+            # entry, which is archived now.
+            if held_back is None:
+                raise
+            held_back.append(str(loop_id))
+    if held_back:
+        return orphaned
+    await _settle_removed_orphans(orphaned)
     return orphaned
 
 

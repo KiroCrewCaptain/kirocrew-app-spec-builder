@@ -30,7 +30,7 @@ from ..repository import (
     _slot_key,
     _touch_spec,
 )
-from ..runtime import _dispatch_turn, _ensure_worker_slot
+from ..runtime import _dispatch_turn, _ensure_worker_slot, _live_slot
 from .execution_state import _effective_status
 from .request_identity import _STALE_CLIENT_ERROR, _pinned_entry, _read_json, _require_auth
 from .turn_guard import _agent_is_writing, _turn_lock
@@ -156,7 +156,7 @@ async def _handle_run_task(request: web.Request) -> web.Response:
     # An autonudge loop already working the whole list would collide with a
     # single-task turn: both write the same files and both check boxes off.
     if (
-        await _effective_status(name, fresh, state.get_slot(_slot_key(name)) if state else None)
+        await _effective_status(name, fresh, _live_slot(state, _slot_key(name)))
         == "executing"
     ):
         return web.json_response(
@@ -218,7 +218,7 @@ async def _handle_run_task(request: web.Request) -> web.Response:
             return web.json_response(
                 {"code": "stale_client", "error": _STALE_CLIENT_ERROR}, status=409
             )
-        current_slot = state.get_slot(_slot_key(name)) if state else None
+        current_slot = _live_slot(state, _slot_key(name))
         if await _effective_status(name, before_slot, current_slot) == "executing":
             return web.json_response(
                 {
@@ -369,7 +369,7 @@ async def _handle_archive(request: web.Request) -> web.Response:
     state = request.app.get("state")
     if (
         archived
-        and await _effective_status(name, fresh, state.get_slot(_slot_key(name)) if state else None)
+        and await _effective_status(name, fresh, _live_slot(state, _slot_key(name)))
         == "executing"
     ):
         # Archiving a running spec would hide a loop that keeps editing files, so

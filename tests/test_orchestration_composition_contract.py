@@ -26,7 +26,9 @@ import pytest
 import backend as backend_package
 from backend import handlers
 from backend import routes as composition
+from harness import use_dashboard_state
 from tests.routes_facade import BACKEND_MODULES, routes
+from tests.routes_helpers import _NoopState
 from tests.test_routes import (
     _BASE,
     _decision_spec,
@@ -197,7 +199,7 @@ def test_every_route_handler_resolves_to_one_canonical_owner():
         if isinstance(node, ast.ImportFrom) and node.module == "handlers"
         for alias in node.names
     ]
-    assert len(entry_points) == 19, entry_points
+    assert len(entry_points) == 18, entry_points
     for name in entry_points:
         entry = getattr(handlers, name)
         owner = sys.modules[entry.__module__]
@@ -278,7 +280,7 @@ async def test_index_lock_precedes_decision_lock_across_a_full_spec_lifecycle(
     ledger = _LockLedger(threading.get_ident())
     monkeypatch.setattr(routes, "_INDEX_LOCK", _OrderedLock(1, "index", ledger))
     monkeypatch.setattr(routes, "_DECISIONS_LOCK", _OrderedLock(2, "decisions", ledger))
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
     spec_dir, slot_key = _decision_spec(tmp_path)
 
     dispatched: list[str] = []
@@ -289,6 +291,13 @@ async def test_index_lock_precedes_decision_lock_across_a_full_spec_lifecycle(
 
     monkeypatch.setattr(routes, "_dispatch_turn", _dispatch)
     state, _slot = _slot_stub()
+
+    async def _close(close_state, slot, key):
+        # The gateway's own close, which the seam's archive runs: it takes the slot
+        # off the registry (and saves the transcript, outside this lock order).
+        close_state._slots.pop(key, None)
+
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _close)
     client.app["state"] = state
     await client.start_server()
     try:
@@ -549,7 +558,7 @@ def _two_slot_creation(tmp_path, monkeypatch, capture=_OWN_FIRST):
             "earlier-generation",
             (dir_key, extra_key, "s", None, None),
         )
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
     monkeypatch.setattr(routes, "_exec_loop_id_for_slot", lambda key: loops.get(key))
     monkeypatch.setattr(routes, "_matching_execution_loops", lambda *_a, **_k: dict(scanned))
     state = types.SimpleNamespace(get_slot=slots.get, _background_tasks=set())
@@ -790,6 +799,9 @@ async def test_a_refused_crash_replay_leaves_the_durable_row_pending(
             "s", "transport", "HTTPS", spec_dir, slot_key, "fp", "Decision: HTTPS", "d1"
         ) == ("recorded", "")
     state, slot = _slot_stub()
+    # The spec's live worker, as the gateway's registry holds it: the seam reserves
+    # (or refuses to) only a live slot of this app.
+    assert state.get_or_create_slot(slot_key, app=routes.APP_NAME) is slot
     if refusal == "stopping":
         monkeypatch.setitem(routes._EXECUTION_STOPS, "s", 1)
     if refusal == "slot_running":
@@ -846,8 +858,8 @@ async def test_a_stale_client_refusal_keeps_its_wire_text(tmp_path, monkeypatch)
 class _RecordingNudgeService:
     """An autonudge service with one live loop that records how it is removed."""
 
-    def __init__(self, loop_id: str) -> None:
-        self.loop = types.SimpleNamespace(id=loop_id, active=True)
+    def __init__(self, loop_id: str, slot_key: str) -> None:
+        self.loop = types.SimpleNamespace(id=loop_id, active=True, slot_key=slot_key)
         self.removed: list[tuple[str, str]] = []
 
     def get_by_slot(self, _key):
@@ -866,8 +878,11 @@ async def test_a_halted_run_names_its_stop_when_it_removes_the_loop(tmp_path, mo
     """Stop's halt removes the spec's own loop, pinned to the captured id, as a
     ``spec_stopped`` stop in the loop's WARNING stop line."""
     spec_dir, slot_key = _decision_spec(tmp_path)
-    service = _RecordingNudgeService("loop-own")
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
+    service = _RecordingNudgeService("loop-own", slot_key)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: service)
+    # The seam's view lists a loop on a live slot this app owns.
+    worker = types.SimpleNamespace(key=slot_key, _app=routes.APP_NAME, running=False, task=None)
+    use_dashboard_state(_NoopState(worker))
 
     await routes._halt_execution(
         None,
@@ -890,7 +905,7 @@ async def test_a_handoff_that_unwinds_after_arming_names_its_stop(tmp_path, monk
     spec_dir, _slot_key = _decision_spec(tmp_path, state={"phase": "tasks"})
     (Path(spec_dir) / "tasks.md").write_text("- [ ] a task\n", encoding="utf-8")
     state, slot = _slot_stub()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: object())
 
     async def _armed_then_busy(**_kw):
         slot.running = True
@@ -902,7 +917,7 @@ async def test_a_handoff_that_unwinds_after_arming_names_its_stop(tmp_path, monk
         removed.append((only_loop_id, stop_reason))
 
     dispatched: list[str] = []
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _armed_then_busy)
+    monkeypatch.setattr("kiro_crew.autonudge_authz.authorize_and_add_nudge", _armed_then_busy)
     monkeypatch.setattr(routes, "_remove_nudge_loop_for_slot", _remove)
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **_k: dispatched.append(a[2]))
     client.app["state"] = state

@@ -27,7 +27,14 @@ from ..repository import (
     _touch_spec,
 )
 from ..repository_sentinel import _prepare_handoff
-from ..runtime import _dispatch_turn, _ensure_worker_slot, _halt_active_turn, _teardown_worker_slot
+from ..runtime import (
+    _dispatch_turn,
+    _ensure_worker_slot,
+    _halt_active_turn,
+    _live_slot,
+    _slots,
+    _teardown_worker_slot,
+)
 from .dispatch_claims import (
     _bind_execution_claim_to_turn,
     _drop_execution_claim,
@@ -45,7 +52,6 @@ from .execution_state import (
     _halt_execution,
     _nudge_service,
     _remove_nudge_loop_for_slot,
-    authorize_and_add_nudge,
 )
 from .request_identity import (
     _STALE_CLIENT_ERROR,
@@ -138,9 +144,8 @@ async def _handle_handoff(request: web.Request) -> web.Response:
     # FAIL CLOSED. Falling through to a single turn would bypass the authorization
     # chokepoint, including slot ownership, message bounds, sentinel checks and SEL
     # audit. An unauthorized run is not a degraded run.
-    slots = _host.chat_slots()
-    svc = _nudge_service()
-    if svc is None or (slots is None and authorize_and_add_nudge is None):
+    slots = _slots()
+    if _nudge_service() is None:
         _audit("spec_handoff_denied", f"{name}: autonudge unavailable", outcome="denied")
         return web.json_response(
             {
@@ -207,7 +212,7 @@ async def _handle_handoff(request: web.Request) -> web.Response:
                 },
                 status=409,
             )
-        live_slot = state.get_slot(_slot_key(name)) if state is not None else None
+        live_slot = _live_slot(state, _slot_key(name))
         try:
             claim, committed = await _claim_execution(
                 name,
@@ -406,30 +411,18 @@ async def _handle_handoff(request: web.Request) -> web.Response:
             )
         handoff_alias_snapshot = _alias_turn_snapshot(state, handoff_aliases)
         try:
-            if slots is not None:
-                # The same chokepoint, reached through the seam, which names the
-                # source ``app:spec-builder`` itself.
-                armed_loop, authz_err, _status = await slots.arm_nudge(
-                    state,
-                    slot,
-                    message=prompt,
-                    idle_secs=120,
-                    max_cycles=_EXEC_MAX_CYCLES,
-                    stop_sentinel_path=sentinel_path,
-                    caller=str(request.get("user") or ""),
-                )
-            else:
-                armed_loop, authz_err, _status = await authorize_and_add_nudge(
-                    svc=svc,
-                    state=state,
-                    slot_key=slot.key,
-                    message=prompt,
-                    idle_secs=120,
-                    max_cycles=_EXEC_MAX_CYCLES,
-                    stop_sentinel_path=sentinel_path,
-                    source="app:spec-builder",
-                    caller=str(request.get("user") or ""),
-                )
+            # The shared chokepoint, reached through the seam, which names the
+            # source ``app:spec-builder`` itself and bounds the loop's runtime by
+            # the owner's ceiling.
+            armed_loop, authz_err, _status = await slots.arm_nudge(
+                state,
+                slot,
+                message=prompt,
+                idle_secs=120,
+                max_cycles=_EXEC_MAX_CYCLES,
+                stop_sentinel_path=sentinel_path,
+                caller=str(request.get("user") or ""),
+            )
         except Exception:
             logger.warning("autonudge arm raised for %s — refusing handoff", name, exc_info=True)
             await _release("authorization raised")
@@ -680,7 +673,7 @@ async def _handle_stop_execution(request: web.Request) -> web.Response:
         # The creation this request verified, carried to the commit below.
         captured_slot_key = _slot_key(name)
         captured_loop_id = _exec_loop_id(name)
-        captured_slot = state.get_slot(_slot_key(name)) if state is not None else None
+        captured_slot = _live_slot(state, _slot_key(name))
         stop_slots = claimed_slot_keys.runtime_slots(state, captured_slot)
         primary_slot = stop_slots[0] if stop_slots else None
         try:

@@ -1,7 +1,8 @@
 """Route tests: blocking work stays off the event loop.
 
-Handlers hand filesystem, index, settings, recents, sandbox and path-validation
-work to a thread, and no async function touches the filesystem inline; route
+Handlers hand filesystem, index, settings and path-validation work to a thread,
+git and the saved transcript are read through gateway seams that prepare and read
+off the loop, and no async function touches the filesystem inline; route
 registration touches no filesystem at all.
 """
 
@@ -9,8 +10,8 @@ from __future__ import annotations
 
 import ast
 import inspect
-import json
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -243,18 +244,21 @@ async def test_aload_index_returns_the_persisted_index(tmp_path, monkeypatch):
     assert await routes._aload_index() == routes._load_index()
 
 
-# ── recents and settings IO off the loop; missing git degrades ───────────────
+# ── settings IO off the loop; missing git degrades ───────────────────────────
 
 
 def test_recents_and_settings_io_stay_off_the_event_loop():
     """The reported stall: the browse handler read (and JSON-parsed) the
     dashboard's recent-projects file plus an is_dir() per candidate inline, and
     the settings handlers read/wrote their file inline. On stalled home storage
-    the picker's very first request froze the whole gateway."""
+    the picker's very first request froze the whole gateway.
+
+    The browse handler no longer reads the recent-projects file at all (the page
+    reads the dashboard's own ``GET /api/recent-projects``), so what is left to
+    pin there is that it reads no file inline."""
 
     browse = inspect.getsource(routes._handle_browse)
-    assert "asyncio.to_thread(_read_recent_projects)" in browse
-    assert "read_text()" not in browse, "recents still read on the event loop"
+    assert "read_text()" not in browse, "browse reads a file on the event loop"
 
     for handler, fn in (
         (routes._handle_get_settings, "_load_settings"),
@@ -262,21 +266,6 @@ def test_recents_and_settings_io_stay_off_the_event_loop():
     ):
         src = inspect.getsource(handler)
         assert f"asyncio.to_thread({fn}" in src, f"{handler.__name__}: {fn} runs on the loop"
-
-
-def test_read_recent_projects_filters_to_existing_dirs(tmp_path, monkeypatch):
-    """Non-vacuous: the extracted helper keeps the filtering behaviour."""
-    home = tmp_path / "cfg"
-    home.mkdir()
-    real = tmp_path / "real-project"
-    real.mkdir()
-    (home / "recent_projects.json").write_text(json.dumps([str(real), str(tmp_path / "gone"), 42]))
-    monkeypatch.setattr(routes, "config_dir", lambda: home)
-
-    assert routes._read_recent_projects() == [str(real)]
-
-    (home / "recent_projects.json").write_text("not json")
-    assert routes._read_recent_projects() == []
 
 
 # ── repo info and handoff validate through the chokepoint ────────────────────
@@ -302,22 +291,45 @@ async def test_persisted_transcript_is_read_off_the_event_loop():
     """The reported stall: the messages endpoint fell back to the PERSISTED
     transcript (a whole JSONL file) and read it inline. That fallback is the case
     that matters — a rehydrated session with no in-memory messages, i.e. right
-    after a gateway restart, which is exactly when the user reopens the spec."""
+    after a gateway restart, which is exactly when the user reopens the spec.
+
+    The rows come through the chat slot seam's ``transcript``, which reads the
+    saved transcript on a worker thread; the backend reads none itself."""
 
     src = inspect.getsource(routes._serialize_messages)
     assert src.lstrip().startswith("async def"), "_serialize_messages is still sync"
-    assert "asyncio.to_thread(" in src and "read_messages" in src
-    for ln in src.splitlines():
+    assert "await _transcript_rows(" in src, "the transcript no longer comes through the seam"
+    assert "await slots.transcript(" in inspect.getsource(routes._transcript_rows)
+    for ln in routes_source().splitlines():
         stripped = ln.strip()
         if stripped.startswith("#") or "logger" in stripped:
             continue
-        if "conversation_log.read_messages" not in stripped:
-            continue
-        assert stripped.startswith(
-            "state.conversation_log.read_messages,"
-        ), f"read_messages still called on the loop: {stripped}"
+        assert "read_messages" not in stripped, f"the backend reads a transcript itself: {stripped}"
     # And the caller must await it, not schedule a coroutine into the payload.
     assert "await _serialize_messages(" in inspect.getsource(routes._handle_messages)
+
+    # Non-vacuous: with no live slot, the saved rows are read on a worker thread.
+    loop_thread = threading.get_ident()
+    readers: list[int] = []
+
+    class _Log:
+        def get_metadata(self, key):
+            return {"app": routes.APP_NAME}
+
+        def read_messages(self, key):
+            readers.append(threading.get_ident())
+            return [{"role": "user", "content": "hello", "ts": "1"}]
+
+    class _State:
+        conversation_log = _Log()
+
+        def get_slot(self, key):
+            return None
+
+    out = await routes._serialize_messages(_State(), "spec-builder-x")
+    assert [m["content"] for m in out] == ["hello"], out
+    assert readers, "the saved transcript was never read"
+    assert loop_thread not in readers, "the saved transcript was read on the event loop"
 
 
 # ── no async function touches the filesystem inline ──────────────────────────
@@ -366,20 +378,28 @@ def test_sandbox_setup_is_offloaded():
     """The reported stall: sandboxed_spawn_argv looks like a string operation but
     probes the sandbox backend (which can shell out on first use on a host) and
     writes the scrubbed-env temp file, so building the argv froze the loop on the
-    first browse."""
+    first browse.
+
+    git now runs through the backend SDK's ``run_sandboxed_async``, which prepares
+    the spawn off the event loop and owns the child; ``_git`` awaits it and builds,
+    spawns or limits nothing on the loop itself."""
+    from kiro_crew.apps import backend_sdk
+
     body = inspect.getsource(routes._git).split('"""')[-1]  # drop docstring prose
-    assert "asyncio.to_thread(" in body and "_prepare_git_spawn" in body
-    for inline in ("sandboxed_spawn_argv(",):
+    assert re.search(
+        r"await run_sandboxed_async\(", body
+    ), "git no longer runs through the backend SDK's sandboxed run"
+    # Limits are applied AFTER exec by the shim, so no preexec callable is built
+    # here at all, and no blocking spawn or argv build runs on the loop.
+    for inline in ("sandboxed_spawn_argv(", "create_subprocess", "subprocess.", "preexec"):
         for line in body.splitlines():
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
             assert inline not in stripped, f"spawn setup still runs on the event loop: {stripped}"
-    prep = inspect.getsource(routes._prepare_git_spawn)
-    assert "sandboxed_spawn_argv(" in prep
-    # Limits are applied AFTER exec by the shim (see test_spawn_preexec_guard), so no
-    # preexec callable is built here at all.
-    assert "preexec" not in prep
+    # The run is the gateway's own coroutine, by reference, never a blocking stand-in.
+    assert routes.run_sandboxed_async is backend_sdk.run_sandboxed_async
+    assert inspect.iscoroutinefunction(routes.run_sandboxed_async)
 
 
 @pytest.mark.asyncio

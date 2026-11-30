@@ -23,6 +23,32 @@ from harness import mount
 _BASE = "/api/apps/spec-builder"
 
 
+def _inline_sensitive_gate(monkeypatch) -> None:
+    """Answer the sensitive-path gate inline, for a test about something else.
+
+    The backend SDK's ``is_sensitive_path`` resolves on the gateway's bounded
+    resolver pool and answers True when a resolution misses its budget. On a loaded
+    runner ``_safe_dir`` then refuses a healthy test root and ``_read_spec_text``
+    reads ``tasks.md`` as absent, so the request or scan stops before the code under
+    test runs. A ``tmp_path`` tree holds no symlinks, so the pre-resolved gate and the
+    reader's ``canonical_gate`` reach the verdict the bounded gate would, off the pool.
+    The app's own bindings of the two SDK names are what is replaced.
+    """
+    from kiro_crew import hooks, security
+
+    def _read_inline(path, *, within_root=None, max_bytes=None, within_root_is_canonical=False):
+        return hooks.safe_read_file_bytes_nolink(
+            path,
+            within_root,
+            max_bytes=max_bytes,
+            within_root_is_canonical=within_root_is_canonical,
+            canonical_gate=True,
+        )
+
+    monkeypatch.setattr(routes, "is_sensitive_path", security.is_sensitive_resolved_path)
+    monkeypatch.setattr(routes, "read_bytes_nofollow", _read_inline)
+
+
 _REAL_DECISIONS_PATH: Path | None = None
 
 
@@ -160,36 +186,60 @@ async def _noop_await(sink: list) -> None:
 
 
 def _slot_stub():
-    """A slot + state pair shaped like the ones _ensure_worker_slot expects."""
+    """A slot + state pair shaped like the gateway's, as the chat slot seam reads them.
+
+    The state's ``get_or_create_slot`` behaves like the gateway's: it registers the
+    slot under the key it was asked for and stamps the app on it, so the seam's
+    ``open`` finds it this app's, and ``get_slot`` answers it from then on.
+    """
 
     class _Slot:
         key = "spec-builder-s"
         running = False
+        turn_running = False
+        task = None
         messages: list = []
+        _deferred_notes: list = []
         _app = ""
         project = ""
+        model = ""
         _titled = False
+        title = ""
 
     slot = _Slot()
 
     class _State:
         def __init__(self):
             self._background_tasks: set[asyncio.Task] = set()
+            self._slots: dict[str, object] = {}
 
         def get_slot(self, key):
-            return None
+            return self._slots.get(key)
 
-        def get_or_create_slot(self, name, app=""):
+        def get_or_create_slot(self, name, app="", **kwargs):
+            slot.key = name
+            slot._app = app
+            if kwargs.get("model"):
+                slot.model = kwargs["model"]
+            self._slots[name] = slot
             return slot
+
+        def push_slots_update(self):
+            pass
 
     return _State(), slot
 
 
 class _RecordingSlot:
-    """Minimal slot: records what _dispatch_turn appends, and reports running."""
+    """Minimal slot of this app: records what _dispatch_turn appends, and reports running."""
 
-    def __init__(self):
+    def __init__(self, key: str = "spec-builder-recording"):
+        self.key = key
+        self._app = routes.APP_NAME
         self.running = True
+        self.turn_running = True
+        self.task = None
+        self._deferred_notes: list = []
         self.appended: list[tuple[str, str]] = []
         self.queued: list[str] = []
         self.queued_origins: list[bool] = []
@@ -203,6 +253,15 @@ class _RecordingSlot:
 
 
 class _NoopState:
+    """A dashboard state holding *slots* (the chat slot seam acts on a live slot only)."""
+
+    def __init__(self, *slots):
+        self._slots = {slot.key: slot for slot in slots}
+        self._background_tasks: set[asyncio.Task] = set()
+
+    def get_slot(self, key):
+        return self._slots.get(key)
+
     def push_slots_update(self):
         pass
 
@@ -238,9 +297,13 @@ class _IdleSlot:
     """A slot of OUR app that is not mid-turn."""
 
     running = False
+    turn_running = False
+    task = None
     messages: list = []
+    _deferred_notes: list = []
     _app = routes.APP_NAME
     project = ""
+    model = ""
     _titled = False
     title = ""
 
@@ -254,13 +317,20 @@ def _state_for(*names):
     slots = {routes._slot_key(n): _IdleSlot(routes._slot_key(n)) for n in names}
 
     class _State:
+        def __init__(self):
+            self._background_tasks: set[asyncio.Task] = set()
+
         def get_slot(self, key):
             return slots.get(key)
 
-        def get_or_create_slot(self, name, app=""):
-            key = routes._slot_key(name)
-            slots.setdefault(key, _IdleSlot(key))
-            return slots[key]
+        def get_or_create_slot(self, name, app="", **_kwargs):
+            # The seam asks by slot KEY, as the gateway's registry is keyed.
+            slot = slots.setdefault(name, _IdleSlot(name))
+            slot._app = app
+            return slot
+
+        def push_slots_update(self):
+            pass
 
     return _State(), slots
 

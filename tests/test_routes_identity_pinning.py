@@ -17,11 +17,13 @@ import threading
 import time
 import types
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from aiohttp import web
 
 from backend.orchestration.request_identity import _ClientClaim
+from harness import use_dashboard_state
 from tests.routes_facade import routes, routes_source
 
 # _never_touch_the_real_state is an autouse fixture: pytest finds it by the name bound here.
@@ -30,7 +32,6 @@ from tests.routes_helpers import (  # noqa: F401
     _decision_spec,
     _make_client,
     _never_touch_the_real_state,
-    _noop_await,
     _redirect_state,
     _slot_stub,
 )
@@ -107,7 +108,7 @@ async def test_detail_serves_normally_when_nothing_changes(tmp_path, monkeypatch
 
     class _Slot:
         key = "spec-builder-steady"
-        _app = routes.APP_NAME
+        _app = ""
         project = ""
         _titled = False
         messages: list = []
@@ -116,23 +117,36 @@ async def test_detail_serves_normally_when_nothing_changes(tmp_path, monkeypatch
     slot = _Slot()
 
     class _State:
+        def __init__(self):
+            self._slots: dict = {}
+
         def get_slot(self, key):
+            return self._slots.get(key)
+
+        def get_or_create_slot(self, name, app="", **_kwargs):
+            # As the gateway's registry does: the asking app is stamped on the new slot.
+            slot.key = name
+            slot._app = app
+            self._slots[name] = slot
             return slot
 
-        def get_or_create_slot(self, name, app=""):
-            return slot
-
-    client.app["state"] = _State()
+    state = _State()
+    client.app["state"] = state
     await client.start_server()
     try:
+        # The first read opens the spec's worker slot and scopes it...
         resp = await client.get(f"{_BASE}/specs/steady")
         body = await resp.json()
+        # ...and the ordinary poll after it reads that same slot.
+        again = await client.get(f"{_BASE}/specs/steady")
     finally:
         await client.close()
 
     assert resp.status == 200
     assert body["phase"] == "requirements"
     assert slot.project == str(tmp_path / "wd")
+    assert again.status == 200
+    assert state._slots == {"spec-builder-steady": slot}
 
 
 @pytest.mark.asyncio
@@ -284,15 +298,20 @@ async def test_pinned_halt_spares_a_replacement_loop_and_slot(tmp_path, monkeypa
 
     class _Loop:
         id = "loop-new"
+        slot_key = "spec-builder-p"
 
     class _Svc:
         def get_by_slot(self, key):
             return _Loop()
 
+        def list_all(self):
+            return [_Loop()]
+
         async def remove(self, loop_id, *, stop_reason=""):
             removed.append(loop_id)
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    # The live AutoNudge service, behind the chat slot seam's view of this app's loops.
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: _Svc())
 
     class _Slot:
         key = "spec-builder-p"
@@ -310,12 +329,16 @@ async def test_pinned_halt_spares_a_replacement_loop_and_slot(tmp_path, monkeypa
         def get_slot(self, key):
             return slots.get(key)
 
+    # The seam's view lists a loop only on a live slot this app owns, read from the
+    # gateway's dashboard state: the replacement's slot is that live slot here.
+    state = use_dashboard_state(_State())
+
     spec_dir = Path(os.path.realpath(tmp_path)) / "spec"
     spec_dir.mkdir()
 
     # Captured NOTHING (no loop/slot at request time) -> nothing may be touched.
     await routes._halt_execution(
-        _State(), "p", spec_dir, reason="test", only_loop_id=None, only_slot=None
+        state, "p", spec_dir, reason="test", only_loop_id=None, only_slot=None
     )
     assert removed == [], "a loop was removed with no capture"
     assert slots["spec-builder-p"] is replacement
@@ -323,13 +346,13 @@ async def test_pinned_halt_spares_a_replacement_loop_and_slot(tmp_path, monkeypa
     # Captured a DIFFERENT loop/slot -> still refused.
     other = _Slot()
     await routes._halt_execution(
-        _State(), "p", spec_dir, reason="test", only_loop_id="loop-ours", only_slot=other
+        state, "p", spec_dir, reason="test", only_loop_id="loop-ours", only_slot=other
     )
     assert removed == [], "the replacement's loop was removed"
 
     # Matching capture -> acts.
     await routes._halt_execution(
-        _State(), "p", spec_dir, reason="test", only_loop_id="loop-new", only_slot=replacement
+        state, "p", spec_dir, reason="test", only_loop_id="loop-new", only_slot=replacement
     )
     assert removed == ["loop-new"]
 
@@ -427,7 +450,7 @@ async def test_controls_reject_a_stale_client_identity(tmp_path, monkeypatch):
     try:
         ex = await client.post(f"{_BASE}/specs/c/execute", json={"spec_dir": stale})
         st = await client.post(f"{_BASE}/specs/c/stop", json={"spec_dir": stale})
-        rm = await client.delete(f"{_BASE}/specs/c?spec_dir={stale}")
+        rm = await client.delete(f"{_BASE}/specs/c", params={"spec_dir": stale})
     finally:
         await client.close()
 
@@ -602,12 +625,21 @@ async def test_teardown_uses_the_captured_slots_own_key(tmp_path, monkeypatch):
             return self._slots.get(key)
 
     state = _State()
-    import kiro_crew.dashboard.chat_persistence as cp
 
-    monkeypatch.setattr(cp, "save_slot_off_loop", lambda *a, **k: _noop_await([]))
+    async def _close(close_state, _slot, key):
+        # The gateway's close, which the chat slot seam's archive runs: it drops the slot.
+        close_state._slots.pop(key, None)
+
+    close = mock.AsyncMock(side_effect=_close)
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", close)
 
     assert await routes._teardown_worker_slot(state, "s", only_slot=slot) is True
-    assert state.asked == [unique], f"looked up {state.asked} instead of the pinned key"
+    # The seam's archive reads the registry under the slot's own key once more before
+    # it closes, so every lookup is the pinned key.
+    assert state.asked and all(
+        key == unique for key in state.asked
+    ), f"looked up {state.asked} instead of the pinned key"
+    close.assert_awaited_once_with(state, slot, unique)
     assert unique not in state._slots
 
 

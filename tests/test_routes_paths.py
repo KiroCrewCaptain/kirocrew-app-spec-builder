@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.routes_facade import routes, routes_source
+from tests.routes_facade import BACKEND_MODULES, routes, routes_source
 
 # _never_touch_the_real_state is an autouse fixture: pytest finds it by the name bound here.
 from tests.routes_helpers import (  # noqa: F401
@@ -221,7 +221,8 @@ def test_spec_read_goes_through_the_descriptor_pinned_helper():
     and validates the DESCRIPTOR it actually read."""
 
     src = inspect.getsource(routes._read_spec_text)
-    assert "safe_read_file_bytes_nolink" in src
+    # The backend SDK's no-follow reader, which validates the descriptor it read.
+    assert "read_bytes_nofollow(" in src
     assert "within_root" in src
     # Compare the BODY, not the docstring — the docstring legitimately names the
     # old check-then-read shape when explaining why it was replaced.
@@ -258,9 +259,15 @@ def test_spec_read_is_size_capped():
 
 def test_gateway_helpers_are_imported_at_module_scope():
     """top-level-imports: a function-local import hides the dependency and makes
-    a test's mock patch target the wrong namespace. Only the dashboard submodules
-    stay deferred, because dashboard.server imports THIS module (documented
-    circular-import exception)."""
+    a test's mock patch target the wrong namespace. No backend function imports a
+    ``kiro_crew`` module or looks one up at call time: the one call-time lookup is
+    the host shim's import of the backend SDK, by its pinned name, so a gateway
+    without it still loads the app (which then refuses). Every backend SDK name
+    the routes call is a module-scope binding of the shim's own object, so a patch
+    through ``routes`` reaches the call."""
+    from backend import _host, decisions, parsers, repository, repository_duplicate
+    from backend import repository_git
+    from backend.orchestration import turn_guard
 
     tree = ast.parse(routes_source())
     local_imports: list[str] = []
@@ -271,31 +278,53 @@ def test_gateway_helpers_are_imported_at_module_scope():
         for inner in ast.walk(node):
             if isinstance(inner, ast.ImportFrom) and (inner.module or "").startswith("kiro_crew"):
                 local_imports.append(inner.module or "")
-            # The built-in's deferred dashboard imports are call-time lookups
-            # through the host shim here (``_host.require(module, name)``).
+            if isinstance(inner, ast.Import):
+                local_imports += [a.name for a in inner.names if a.name.startswith("kiro_crew")]
+            # A call-time lookup: ``importlib.import_module(...)`` / ``__import__(...)``.
             if (
                 isinstance(inner, ast.Call)
-                and isinstance(inner.func, ast.Attribute)
-                and inner.func.attr in ("require", "_host_attr")
+                and getattr(inner.func, "attr", getattr(inner.func, "id", None))
+                in ("import_module", "__import__")
                 and inner.args
-                and isinstance(inner.args[0], ast.Constant)
             ):
-                deferred.append(str(inner.args[0].value))
+                deferred.append(ast.unparse(inner.args[0]))
 
-    assert not local_imports, f"a kiro_crew import outside the host shim: {local_imports}"
-    # Every remaining call-time lookup must be a documented dashboard deferral.
-    assert deferred, "guard is vacuous: expected the dashboard deferrals"
-    for mod in deferred:
-        assert mod.startswith("kiro_crew.dashboard."), f"undocumented deferred lookup: {mod}"
+    assert not local_imports, f"a function-local kiro_crew import: {local_imports}"
+    # The guard sees the shim's one lookup, so it is not vacuous, and it is the only one.
+    assert deferred == ["BACKEND_SDK"], f"undocumented call-time lookup: {deferred}"
+    assert _host.BACKEND_SDK == "kiro_crew.apps.backend_sdk"
 
-    for name in (
-        "safe_read_file_bytes_nolink",
-        "sandboxed_spawn_argv",
-        "create_subprocess_limited",
-        "authorize_and_add_nudge",
-        "CHAT_TURN_TIMEOUT",
-    ):
-        assert hasattr(routes, name), f"{name} is not bound at module scope"
+    # The bindings the routes call, each the shim's own object at module scope.
+    bound_from_the_shim = {
+        repository: (
+            "RENAME_NOREPLACE_AVAILABLE",
+            "atomic_write",
+            "config_dir",
+            "fd_real_path",
+            "is_sensitive_path",
+            "read_bytes_nofollow",
+        ),
+        repository_git: ("run_sandboxed_async",),
+        repository_duplicate: ("rename_noreplace",),
+        decisions: ("atomic_write", "config_dir", "open_file_no_reparse"),
+        parsers: ("iter_fence_spans",),
+        turn_guard: ("IS_MACOS",),
+    }
+    for module, names in bound_from_the_shim.items():
+        for name in names:
+            assert name in vars(module), f"{module.__name__}.{name} is not bound at module scope"
+            assert (
+                vars(module)[name] is vars(_host)[name]
+            ), f"{module.__name__}.{name} is not the host shim's binding"
+    # No module binds a host name of its own: wherever one appears, it is the shim's.
+    for module in BACKEND_MODULES:
+        for name in _host.HOST_NAMES:
+            if module is not _host and name in vars(module):
+                assert (
+                    vars(module)[name] is vars(_host)[name]
+                ), f"{module.__name__}.{name} is bound outside the host shim"
+    for name in _host.HOST_NAMES:
+        assert name in vars(_host), f"{name} is not bound at module scope in the host shim"
 
 
 # ── path validation off the loop; the slot-scoping chokepoint ────────────────
@@ -349,8 +378,12 @@ async def test_repo_info_refuses_a_sensitive_path(tmp_path, monkeypatch):
 
     await client.start_server()
     try:
-        denied = await (await client.get(f"{_BASE}/repo-info?path={sensitive}")).json()
-        allowed = await (await client.get(f"{_BASE}/repo-info?path={ordinary}")).json()
+        denied = await (
+            await client.get(f"{_BASE}/repo-info", params={"path": str(sensitive)})
+        ).json()
+        allowed = await (
+            await client.get(f"{_BASE}/repo-info", params={"path": str(ordinary)})
+        ).json()
     finally:
         await client.close()
 
@@ -423,7 +456,11 @@ async def test_indexed_working_dir_is_revalidated(tmp_path, monkeypatch):
     disk and the agent this app runs can be talked into rewriting files, so a
     rewritten entry would start the next turn inside a credential directory --
     where relative reads sidestep every per-path check this app makes. It now goes
-    back through the _safe_dir chokepoint and an unusable value refuses the slot."""
+    back through the _safe_dir chokepoint and an unusable value refuses the slot.
+
+    The chat slot seam stamps the project on a slot it opens anew, and an existing
+    slot keeps the one it has, so the slot is first opened by these calls, then
+    asked for again once it exists: the revalidation refuses in both cases."""
     vault = Path(os.path.realpath(tmp_path)) / "vault"
     vault.mkdir()
     ordinary = Path(os.path.realpath(tmp_path)) / "project"
@@ -431,45 +468,71 @@ async def test_indexed_working_dir_is_revalidated(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "is_sensitive_path", lambda p: str(vault) in str(p))
 
     class _Slot:
-        key = "spec-builder-x"
-        _app = routes.APP_NAME
+        key = ""
+        _app = ""
         project = ""
         _titled = True
 
     slot = _Slot()
 
     class _State:
+        """The gateway's registry, as the seam reads it: no slot until one is opened."""
+
+        def __init__(self):
+            self._slots: dict[str, _Slot] = {}
+
         def get_slot(self, key):
+            return self._slots.get(key)
+
+        def get_or_create_slot(self, name, app="", **_kwargs):
+            slot.key, slot._app = name, app
+            self._slots[name] = slot
             return slot
 
-        def get_or_create_slot(self, name, app=""):
-            return slot
+    state = _State()
 
-    # Sensitive target -> refused, and the cwd is NOT set.
-    assert await routes._ensure_worker_slot(_State(), "x", {"working_dir": str(vault)}) is None
+    # Sensitive target -> refused, and the cwd is NOT set: no slot is opened at all.
+    assert await routes._ensure_worker_slot(state, "x", {"working_dir": str(vault)}) is None
     assert slot.project == "", "a sensitive directory became the agent's cwd"
+    assert state.get_slot("spec-builder-x") is None, "a slot was opened for a refused directory"
 
     # Non-existent path -> also refused (the chokepoint requires an existing dir).
     assert (
-        await routes._ensure_worker_slot(_State(), "x", {"working_dir": str(tmp_path / "gone")})
+        await routes._ensure_worker_slot(state, "x", {"working_dir": str(tmp_path / "gone")})
         is None
     )
     assert slot.project == ""
+    assert state.get_slot("spec-builder-x") is None
 
     # Ordinary project -> accepted and scoped.
-    assert await routes._ensure_worker_slot(_State(), "x", {"working_dir": str(ordinary)}) is slot
+    assert await routes._ensure_worker_slot(state, "x", {"working_dir": str(ordinary)}) is slot
     assert slot.project == str(ordinary)
+
+    # The slot exists now: a rewritten entry is still refused, and the cwd is kept.
+    assert await routes._ensure_worker_slot(state, "x", {"working_dir": str(vault)}) is None
+    assert (
+        await routes._ensure_worker_slot(state, "x", {"working_dir": str(tmp_path / "gone")})
+        is None
+    )
+    assert slot.project == str(ordinary), "a refused directory became the agent's cwd"
 
 
 def test_working_dir_validation_is_offloaded():
     """Source guard: the validation must not stat on the event loop, and it must
-    run BEFORE the assignment it protects."""
+    run BEFORE the assignment it protects.
+
+    The project is stamped by the chat slot seam's ``open``, with the validated
+    value; the app no longer assigns ``slot.project`` itself."""
     src = inspect.getsource(routes._ensure_worker_slot)
-    assert "asyncio.to_thread(_safe_dir" in src
-    assert src.index("safe_wd = await asyncio.to_thread") < src.index(
-        "slot.project ="
+    body = src.split('"""', 2)[-1]  # the code, not the docstring's prose
+    assert "asyncio.to_thread(_safe_dir" in body
+    assert body.index("safe_wd = await asyncio.to_thread") < body.index(
+        "slots.open("
     ), "the cwd is assigned before it is validated"
-    assert "slot.project = wd" not in src, "the raw indexed value is still assigned"
+    assert "project=str(safe_wd)" in body, "the slot is not opened with the validated directory"
+    assert "slot.project = wd" not in body, "the raw indexed value is still assigned"
+    assert "project=wd" not in body, "the raw indexed value is still stamped"
+    assert "slot.project =" not in body, "the app assigns the cwd itself, past the seam"
 
 
 # ── discovery validates each root; controls reject a stale identity ──────────

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import _host
+from ._host import iter_fence_spans
 
 if TYPE_CHECKING:
     from markdown_it import MarkdownIt
@@ -22,17 +23,8 @@ if TYPE_CHECKING:
 #: caller) that sets it False forces the fail-closed path.
 _HAS_SECURITY: bool | None = None
 
-#: The gateway's own fence scanner for long ``tasks.md`` files (pure, no policy).
-iter_fence_spans = _host.iter_fence_spans
-
-if _host.host_is_sensitive_path is not None:
-    is_sensitive_path = _host.host_is_sensitive_path
-else:
-
-    def is_sensitive_path(path: str) -> bool:  # type: ignore[misc]
-        """Fail closed when path sensitivity cannot be determined."""
-        return True
-
+# ``iter_fence_spans`` is the gateway's own fence scanner for long ``tasks.md``
+# files (backend SDK; pure, no policy); ``None`` without the SDK.
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 # ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would then reach
@@ -52,6 +44,24 @@ def _known_status(value: object) -> str:
     """The stored status if this app recognises it, else "planning"."""
     text = str(value or "")
     return text if text in _VALID_STATUSES else "planning"
+
+
+# ── path spellings ───────────────────────────────────
+
+
+def _plain_path(path: str) -> str:
+    """*path* without Windows' extended-length ``\\\\?\\`` prefix. Lexical only.
+
+    ``\\\\?\\UNC\\host\\share`` folds to ``\\\\host\\share`` and
+    ``\\\\?\\C:\\x`` to ``C:\\x``; any other spelling is returned unchanged.
+    One ``realpath`` can keep the prefix while another does not, and the lone prefix
+    would then read as a containment escape.
+    """
+    if isinstance(path, str) and path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if isinstance(path, str) and path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 # ── redaction ──────────────────────────────────────────────────────────────

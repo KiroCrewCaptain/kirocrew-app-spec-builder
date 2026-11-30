@@ -285,6 +285,9 @@ async def test_replay_retains_a_relayed_answer_when_the_model_may_have_consumed_
     pending = (await routes._pending_decisions(spec_dir))[0]
     state, slot = _slot_stub()
     state._background_tasks = set()
+    # The outbox reads the slot's rows through the chat slot seam, which answers the
+    # live rows only for this app's own live slot: register it as the gateway would.
+    assert state.get_or_create_slot(slot_key, app=routes.APP_NAME) is slot
     slot.messages = []
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
@@ -350,6 +353,9 @@ async def test_replay_skips_a_stale_relay_that_precedes_a_current_answer(tmp_pat
     assert outcome == routes._CLAIM_RECORDED
 
     state, slot = _slot_stub()
+    # The seam reserves a turn only on this app's own live slot, as
+    # ``_ensure_worker_slot`` hands the recovery POST one.
+    assert state.get_or_create_slot(slot_key, app=routes.APP_NAME) is slot
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **_k: dispatched.append(a[2]))
 
@@ -530,6 +536,8 @@ async def test_a_message_queued_behind_a_refused_reservation_is_drained(monkeypa
     from kiro_crew.dashboard import chat_runner
 
     state, slot = _slot_stub()
+    # The seam reserves a turn only on this app's own live slot.
+    assert state.get_or_create_slot(slot.key, app=routes.APP_NAME) is slot
     slot._queue = []
     drained = asyncio.Event()
 

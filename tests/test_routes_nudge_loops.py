@@ -14,11 +14,14 @@ import threading
 
 import pytest
 
+from harness import use_dashboard_state
 from tests.routes_facade import routes
 
 # _never_touch_the_real_state is an autouse fixture: pytest finds it by the name bound here.
 from tests.routes_helpers import (  # noqa: F401
+    _IdleSlot,
     _never_touch_the_real_state,
+    _NoopState,
     _redirect_state,
 )
 from kiro_crew.testing.fixtures import one_pool_thread  # noqa: F401 (fixture)
@@ -49,8 +52,9 @@ async def test_stale_executing_status_settles_back_to_planning(tmp_path, monkeyp
     class _Idle:
         running = False
 
-    # No loop at all (the capped loop was removed) -> settles.
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    # No loop at all (the capped loop was removed) -> settles. With no AutoNudge
+    # service the chat slot seam's view of it is None.
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
     assert await routes._effective_status("done", meta, _Idle()) == "planning"
     assert routes._load_index()["done"]["status"] == "planning", "status not persisted"
 
@@ -62,28 +66,34 @@ async def test_live_execution_is_not_settled(tmp_path, monkeypatch):
     _redirect_state(monkeypatch, tmp_path)
     routes._save_index({"live": {"spec_dir": "/s/live", "status": "executing"}})
     meta = routes._load_index()["live"]
-
-    class _Idle:
-        running = False
+    slot_key = routes._slot_key("live")
+    # The chat slot seam's AutoNudge view lists only the loops on this app's own
+    # live slots, read from the gateway's dashboard state: the spec's idle worker.
+    idle = _IdleSlot(slot_key)
+    use_dashboard_state(_NoopState(idle))
 
     class _Loop:
         def __init__(self, active):
             self.id = "l1"
+            self.slot_key = slot_key
             self.active = active
 
     def _svc(active):
         class _Svc:
             def get_by_slot(self, key):
-                return _Loop(active)
+                return _Loop(active) if key == slot_key else None
+
+            def list_all(self):
+                return [_Loop(active)]
 
         return lambda: _Svc()
 
-    monkeypatch.setattr(routes, "_autonudge_instance", _svc(True))
-    assert await routes._effective_status("live", meta, _Idle()) == "executing"
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", _svc(True))
+    assert await routes._effective_status("live", meta, idle) == "executing"
     assert routes._load_index()["live"]["status"] == "executing"
 
-    monkeypatch.setattr(routes, "_autonudge_instance", _svc(False))
-    assert await routes._effective_status("live", meta, _Idle()) == "planning"
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", _svc(False))
+    assert await routes._effective_status("live", meta, idle) == "planning"
 
 
 @pytest.mark.asyncio
@@ -93,7 +103,7 @@ async def test_running_turn_keeps_executing(tmp_path, monkeypatch):
     _redirect_state(monkeypatch, tmp_path)
     routes._save_index({"one": {"spec_dir": "/s/one", "status": "executing"}})
     meta = routes._load_index()["one"]
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
 
     class _Busy:
         running = True

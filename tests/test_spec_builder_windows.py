@@ -11,8 +11,13 @@ the crew home -- runs there unchanged.
 
 import json
 from pathlib import Path
+from unittest import mock
+
+import pytest
+from aiohttp.test_utils import make_mocked_request
 
 from kiro_crew import platform_compat
+from tests.routes_helpers import _inline_sensitive_gate
 
 APP_DIR = Path(__file__).resolve().parents[1]
 
@@ -23,10 +28,10 @@ def _manifest() -> dict:
 
 # --- phase 2: encoding pinned on every JSON state read ---
 #
-# All four files are WRITTEN as UTF-8 (``text.encode("utf-8")`` in the atomic
-# writer), but were READ with ``encoding=None``, i.e. the platform default: cp936
-# under a zh-CN Windows install, cp1252 under en-US. Any non-ASCII byte in a spec
-# name, project path or branch then decoded wrong or raised -- and
+# The app's state files are WRITTEN as UTF-8 (``text.encode("utf-8")`` in the
+# atomic writer), but were READ with ``encoding=None``, i.e. the platform default:
+# cp936 under a zh-CN Windows install, cp1252 under en-US. Any non-ASCII byte in a
+# spec name, project path or branch then decoded wrong or raised -- and
 # ``UnicodeDecodeError`` is a ``ValueError``, NOT an ``OSError`` or a
 # ``JSONDecodeError``, so it slipped past the very handlers written to degrade
 # these reads to empty state: the spec list 500'd instead of coming back empty.
@@ -92,17 +97,49 @@ def test_index_snapshot_read_pins_utf8(tmp_path, monkeypatch):
     assert spy.seen["index.json"] == "utf-8"
 
 
-def test_recent_projects_read_pins_utf8_and_keeps_a_non_ascii_folder(tmp_path, monkeypatch):
-    from backend import repository as repo
+@pytest.mark.asyncio
+async def test_the_folder_picker_decodes_no_recent_projects_file(tmp_path, monkeypatch):
+    """The dashboard's recent projects are the page's own ``GET /api/recent-projects``.
 
+    The app no longer reads ``recent_projects.json`` at all, so no host encoding can
+    reach that list through it, and its browse feed carries no ``recents``, not even
+    on the initial empty-path call that used to attach them.
+    """
+    from backend import _host, handlers
+
+    data_home = _host.config_dir()
+    data_home.mkdir(parents=True, exist_ok=True)
     project = tmp_path / "最近的项目"
     project.mkdir()
-    (tmp_path / "recent_projects.json").write_text(json.dumps([str(project)]), encoding="utf-8")
-    monkeypatch.setattr(repo, "config_dir", lambda: tmp_path)
+    (data_home / "recent_projects.json").write_text(
+        json.dumps([str(project)]), encoding="utf-8"
+    )
+    # The empty-path call browses the home directory: an empty one, not the runner's.
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    _inline_sensitive_gate(monkeypatch)
+    monkeypatch.setattr(handlers, "_repo_info", mock.AsyncMock(return_value={"is_git": False}))
     spy = _ReadTextSpy(monkeypatch)
+    opened: list[str] = []
+    real_read_bytes = Path.read_bytes
 
-    assert repo._read_recent_projects() == [str(project)]
-    assert spy.seen["recent_projects.json"] == "utf-8"
+    def spy_bytes(path_self):
+        opened.append(Path(path_self).name)
+        return real_read_bytes(path_self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_bytes)
+    request = make_mocked_request("GET", "/api/apps/spec-builder/browse")
+    request["user"] = "local-app"
+
+    with mock.patch("kiro_crew.apps.audit_sdk.sel", lambda: mock.MagicMock()):
+        response = await handlers._handle_browse(request)
+
+    assert response.status == 200
+    assert "recents" not in json.loads(response.body)
+    assert "recent_projects.json" not in spy.seen
+    assert "recent_projects.json" not in opened
 
 
 def test_a_corrupt_state_file_degrades_to_empty_instead_of_raising(tmp_path, monkeypatch):
