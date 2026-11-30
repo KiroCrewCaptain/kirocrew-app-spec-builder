@@ -387,7 +387,7 @@ def _worker_entry(tmp_path: Path, **over) -> dict:
 
     A subdirectory, never ``tmp_path`` itself: the seam's ``open`` judges a new
     slot's project with the new-chat route's own check, which on macOS refuses a
-    directory that overlaps the data home (``tmp_path / "kirocrew-home"``).
+    directory that overlaps the data home (the conftest's ``kirocrew-home``).
     """
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)

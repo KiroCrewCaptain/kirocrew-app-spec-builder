@@ -60,7 +60,8 @@ def _project(tmp_path: Path) -> Path:
 
     The chat slot seam judges a new slot's project with the new-chat route's own
     check, which on macOS refuses a directory overlapping the data home, and the
-    data home is ``tmp_path/kirocrew-home``: ``tmp_path`` itself is never a project.
+    data home lives beside ``tmp_path``; a subdirectory is the project, never
+    ``tmp_path`` itself.
     """
     project = tmp_path / "project"
     project.mkdir(exist_ok=True)

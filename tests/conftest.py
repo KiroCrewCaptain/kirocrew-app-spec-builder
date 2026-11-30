@@ -175,8 +175,14 @@ def sel_private_root(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _isolated_home(tmp_path: Path, _floor_monkeypatch: pytest.MonkeyPatch) -> Path:
-    home = tmp_path / "kirocrew-home"
+def _isolated_home(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, _floor_monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    # Beside the test's own tmp_path, never inside it: the context the gateway builds
+    # for a manifest that declares storage creates the app's data directory, and
+    # tests that list tmp_path (a sentinel write, a folder browse) must see only
+    # what they made there.
+    home = tmp_path_factory.mktemp("kirocrew-home")
     _floor_monkeypatch.setenv("KIROCREW_HOME", str(home))
     _floor_monkeypatch.setenv("KIROCREW_WORKSPACE", str(tmp_path / "kirocrew-workspace"))
     return home
