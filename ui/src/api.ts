@@ -101,6 +101,10 @@ export interface SpecDetail {
   /** The chat slot this spec's conversation lives in. Server-assigned and
    *  per-creation, so it must never be derived client-side from the name. */
   slot_key?: string
+  /** False when `slot_key` names no chat slot this app owns (the spec's worktree is
+   *  gone and no slot of this app's is live or restorable under the key): the page
+   *  then mounts no chat on it. The key stays, as the identity Delete sends back. */
+  chat_slot_owned?: boolean
   /** The spec's directory as the backend rendered it. Sent back with every
    *  mutation as a client-captured identity, so a stale tab cannot drive a
    *  same-name spec that was deleted and recreated elsewhere. */

@@ -186,6 +186,22 @@ describe('SpecDetail header', () => {
     expect(screen.queryByRole('button', { name: /Start building/i })).not.toBeInTheDocument()
   })
 
+  it('mounts no chat on a key the backend says is not a slot of this app', async () => {
+    installFetch({ ...BASE, stale: 'worktree_missing', chat_slot_owned: false })
+    renderDetail()
+
+    // The detail itself renders (Delete still needs its identity), the chat does not.
+    expect(await screen.findByTitle('/proj/checkout')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-column')).not.toBeInTheDocument()
+  })
+
+  it('mounts the chat on a slot the backend says this app owns', async () => {
+    installFetch({ ...BASE, chat_slot_owned: true })
+    renderDetail()
+
+    expect(await screen.findByTestId('chat-column')).toHaveAttribute('data-slot', 'spec-builder-checkout-99')
+  })
+
   it('announces agent activity while the spec is running', async () => {
     installFetch({ ...BASE, running: true })
     renderDetail()

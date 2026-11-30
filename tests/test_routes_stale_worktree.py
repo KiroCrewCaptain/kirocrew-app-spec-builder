@@ -142,6 +142,8 @@ async def test_list_and_detail_report_why_a_spec_is_stale(tmp_path, monkeypatch,
     assert listed["specs"][0]["stale"] == stale
     assert detail.status == 200, "detail must be served, not a 409 blaming another app"
     assert body["stale"] == stale
+    # An intact or branch-changed spec opens its worker slot, so its chat mounts.
+    assert body["chat_slot_owned"] is (stale != "worktree_missing")
 
 
 @pytest.mark.asyncio
@@ -175,8 +177,8 @@ async def test_a_missing_worktree_still_refuses_a_foreign_slot(tmp_path, monkeyp
 
     The chat slot seam answers only this app's own slots, so with the worktree gone,
     where no slot is opened, a foreign slot reads exactly as no slot: the detail is
-    served without anything of it (no running flag, no transcript counters), and the
-    gateway's own app slot check refuses the page's chat reads of that key.
+    served without anything of it (no running flag, no transcript counters), and it
+    says the key names no slot of this app's, so the page mounts no chat on it.
     """
 
     async def _nothing_restored(*_a, **_k):
@@ -209,6 +211,7 @@ async def test_a_missing_worktree_still_refuses_a_foreign_slot(tmp_path, monkeyp
     # the missing worktree is served (it was a 409 slot_owned_by_another_app).
     assert resp.status == 200
     assert body["stale"] == "worktree_missing"
+    assert body["chat_slot_owned"] is False, "the page would mount its chat on a foreign key"
     assert body["running"] is False, "the foreign slot's running turn was reported"
     assert body["context"]["turns"] == 0, "the foreign slot's transcript was read"
     assert "their private request" not in json.dumps(body)
@@ -230,6 +233,7 @@ async def test_a_missing_worktree_reads_our_slot_without_scoping_or_creating_one
         none_yet = await client.get(f"{_BASE}/specs/demo")
         assert none_yet.status == 200
         assert state._slots == {}, "a stale spec must not materialize a worker slot"
+        assert (await none_yet.json())["chat_slot_owned"] is False, "no slot of ours to chat in"
 
         ours = _Slot()
         ours.key = routes._slot_key("demo")
@@ -241,4 +245,5 @@ async def test_a_missing_worktree_reads_our_slot_without_scoping_or_creating_one
         await client.close()
     assert owned.status == 200
     assert body["slot_key"] == ours.key
+    assert body["chat_slot_owned"] is True
     assert ours.project == "/kept", "the slot was rescoped onto a directory that no longer exists"

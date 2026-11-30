@@ -438,8 +438,10 @@ async def _handle_get(request: web.Request) -> web.Response:
         # message into it and approve its tool calls from this app. Refuse the
         # whole detail read instead. With the worktree gone no slot is opened, and
         # the chat slot seam answers only this app's own, so a foreign slot under
-        # the key is never handed to the page from here; the gateway's own app
-        # slot check refuses the page's chat reads of one.
+        # the key reads exactly as no slot: the detail is still served (Delete
+        # needs its identity), but ``chat_slot_owned`` is false and the page
+        # mounts no chat on the key, so nothing of a slot this app cannot prove
+        # it owns reaches the page.
         return web.json_response(
             {
                 "code": "slot_owned_by_another_app",
@@ -468,6 +470,10 @@ async def _handle_get(request: web.Request) -> web.Response:
             # from the live slot when there is one, otherwise resolved from the
             # index, so the value always names the session the app itself scoped.
             "slot_key": getattr(slot, "key", None) or _slot_key(name),
+            # Whether that key names a slot this app owns. False only when no slot
+            # was opened (a missing worktree) and none of this app's is live or
+            # restorable under the key: the page then mounts no chat on it.
+            "chat_slot_owned": slot is not None,
             "status": await _effective_status(name, meta, slot),
             # The selected-spec indicator and fast poll consume the same live flag
             # as the list endpoint.
