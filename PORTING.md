@@ -152,7 +152,8 @@ own response and denial row, and one without the scrubber withholds every text.
   stopped or archived, `open` refuses it (`spec_slot_foreign_denied`), and the
   directory busy checks no longer count it. For a spec whose worktree is gone
   (where no slot is opened) the detail read therefore cannot tell such a slot
-  from no slot; the gateway's own app slot check keeps the page from reading it.
+  from no slot, so it answers `chat_slot_owned: false` and the page mounts no
+  chat on the key; Delete still has the identity it sends back.
 - **AutoNudge loops are this app's view.** The live view lists the loops on
   this app's live slots; the maintenance view adds the ones whose saved
   transcript records this app, for the orphan cleanup.
