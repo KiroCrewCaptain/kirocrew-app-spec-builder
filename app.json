@@ -5,7 +5,7 @@
   "description": "Spec-driven development inside Kiro Crew: turn a feature idea into Requirements → Design → Tasks with an embedded agent, review the markdown in-app, then hand the approved plan off to an autonomous execution session.",
   "author": "kirocrew",
   "license": "Apache-2.0",
-  "minKiroCrewVersion": "0.13.0",
+  "minKiroCrewVersion": "0.16.0",
   "tags": [
     "specs",
     "kiro",

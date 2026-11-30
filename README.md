@@ -255,8 +255,9 @@ surfaces:
 module names `kiro_crew` (`tests/test_no_host_imports.py`). On a Kiro Crew that
 lacks one of them the app's health says what is missing, and every request that
 needs it answers 503 `host_unsupported` with a sentence naming it; nothing runs on
-a weaker path. `minKiroCrewVersion` is 0.13.0, the first release whose route
-registry serves an installed app's routes at all.
+a weaker path. `minKiroCrewVersion` is 0.16.0, the first release line at App Kit
+level 21, so an older Kiro Crew refuses to install or update to this release and
+keeps the one it runs.
 
 ### Install from a clone
 
