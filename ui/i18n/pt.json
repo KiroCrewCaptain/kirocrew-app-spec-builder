@@ -152,6 +152,7 @@
           "active": "ATIVOS",
           "agent_working": "agente trabalhando",
           "an_agent_is_working": "Um agente está trabalhando",
+          "archived": "Arquivadas",
           "filter_specs": "Filtrar as specs",
           "filter_specs_by_name": "Filtrar as specs por nome",
           "new_spec": "Nova spec",
@@ -219,11 +220,6 @@
         "detailOverflowMenu": {
           "more_actions": "Mais ações"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "Arquivadas"
       }
     }
   },

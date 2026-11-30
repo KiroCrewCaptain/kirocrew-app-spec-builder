@@ -150,6 +150,7 @@
           "active": "進行中",
           "agent_working": "エージェント処理中",
           "an_agent_is_working": "エージェントが処理中です",
+          "archived": "アーカイブ済み",
           "filter_specs": "スペックをフィルタリング",
           "filter_specs_by_name": "スペックを名前でフィルタリング",
           "new_spec": "新しいスペック",
@@ -215,11 +216,6 @@
         "detailOverflowMenu": {
           "more_actions": "その他の操作"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "アーカイブ済み"
       }
     }
   },

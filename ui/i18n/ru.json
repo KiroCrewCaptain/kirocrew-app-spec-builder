@@ -153,6 +153,7 @@
           "active": "В РАБОТЕ",
           "agent_working": "агент работает",
           "an_agent_is_working": "Агент работает",
+          "archived": "В архиве",
           "filter_specs": "Фильтровать спеки",
           "filter_specs_by_name": "Фильтровать спеки по имени",
           "new_spec": "Новая спека",
@@ -221,11 +222,6 @@
         "detailOverflowMenu": {
           "more_actions": "Другие действия"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "В архиве"
       }
     }
   },

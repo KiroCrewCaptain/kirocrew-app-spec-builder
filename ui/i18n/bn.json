@@ -151,6 +151,7 @@
           "active": "সক্রিয়",
           "agent_working": "এজেন্ট কাজ করছে",
           "an_agent_is_working": "একজন এজেন্ট কাজ করছে",
+          "archived": "সংরক্ষণাগারে",
           "filter_specs": "spec ফিল্টার করুন",
           "filter_specs_by_name": "নাম দিয়ে spec ফিল্টার করুন",
           "new_spec": "নতুন spec",
@@ -217,11 +218,6 @@
         "detailOverflowMenu": {
           "more_actions": "আরও অ্যাকশন"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "সংরক্ষণাগারে"
       }
     }
   },
