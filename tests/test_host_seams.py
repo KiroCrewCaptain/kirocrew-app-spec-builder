@@ -434,5 +434,60 @@ def test_the_prefix_fold_strips_only_the_extended_prefix():
     assert parsers._plain_path("/repo") == "/repo"
 
 
+# ── the hand-edited settings file ───────────────────────────────────────────
+
+_BOM_SAMPLES = (
+    b"\xff\xfe\x00\x00{\x00\x00\x00",
+    b"\x00\x00\xfe\xff\x00\x00\x00{",
+    b"\xff\xfe{\x00",
+    b"\xfe\xff\x00{",
+    '{"a": 1}'.encode("utf-16-le"),
+    '{"a": 1}'.encode("utf-16-be"),
+    "\ufeff{}".encode("utf-8"),
+    b"{}",
+    b"",
+    b"{",
+    b"\x00{",
+    b"{\x00\x00",
+)
+
+
+def test_the_wide_byte_order_mark_check_matches_the_host():
+    # The app's own copy of a pure helper; this keeps it from drifting from the words
+    # Kiro Crew uses for its own hand-edited JSON.
+    from kiro_crew.user_json import wide_bom_reason
+
+    for raw in _BOM_SAMPLES:
+        assert parsers._settings_encoding_problem(raw) == wide_bom_reason(raw), raw
+    assert (
+        parsers._settings_encoding_problem(b"\xff\xfe{\x00")
+        == "it is saved as UTF-16; re-save it as UTF-8"
+    )
+    assert parsers._settings_encoding_problem('{"a": 1}'.encode("utf-16-le")) is not None
+    assert parsers._settings_encoding_problem(b"{}") is None
+
+
+def test_the_settings_parse_matches_the_hosts_user_json_read():
+    from kiro_crew.user_json import loads_user_json
+
+    for text in ("\ufeff{}", "{}", '\ufeff{"a": [1]}'):
+        assert parsers._loads_settings_json(text) == loads_user_json(text)
+    with pytest.raises(json.JSONDecodeError):
+        parsers._loads_settings_json("\ufeff\ufeff{}")
+
+
+def test_settings_read_names_a_wide_file(tmp_path, caplog):
+    path = tmp_path / "settings.json"
+    path.write_text('{"base_path": "x"}', encoding="utf-16")
+    with (
+        mock.patch.object(repository, "_settings_path", lambda: path),
+        caplog.at_level("WARNING", logger=repository.logger.name),
+    ):
+        assert repository._load_settings() == {"base_path": "", "model": ""}
+    assert [r.getMessage() for r in caplog.records if r.name == repository.logger.name] == [
+        f"Ignoring {path}: it is saved as UTF-16; re-save it as UTF-8"
+    ]
+
+
 def test_the_route_adapter_is_a_coroutine_function():
     assert asyncio.iscoroutinefunction(routes._route("_handle_list"))

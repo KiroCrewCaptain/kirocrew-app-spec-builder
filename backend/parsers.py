@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import functools
 import hashlib
 import json
@@ -46,7 +47,45 @@ def _known_status(value: object) -> str:
     return text if text in _VALID_STATUSES else "planning"
 
 
-# ── path spellings ───────────────────────────────────
+# ── hand-edited files and path spellings ───────────────────────────────────
+
+
+#: Wide byte-order marks a Windows editor leaves on a redirected file (PowerShell
+#: 5.1's ``>`` and ``Out-File`` default to UTF-16LE with a mark). Longest first: a
+#: UTF-32LE mark begins with the UTF-16LE one.
+_WIDE_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "UTF-32"),
+    (codecs.BOM_UTF32_BE, "UTF-32"),
+    (codecs.BOM_UTF16_LE, "UTF-16"),
+    (codecs.BOM_UTF16_BE, "UTF-16"),
+)
+
+
+def _settings_encoding_problem(raw: bytes) -> str | None:
+    """The repair a user should make when *raw* is UTF-16 or UTF-32 text, else ``None``.
+
+    A wide byte-order mark names its family; without one, ASCII text saved as
+    UTF-16 shows as alternating NUL bytes in its first four. The words are the
+    ones Kiro Crew uses for its own hand-edited JSON files, so the log line reads
+    the same for this app's ``settings.json``.
+    """
+    for mark, family in _WIDE_BYTE_ORDER_MARKS:
+        if raw.startswith(mark):
+            return f"it is saved as {family}; re-save it as UTF-8"
+    nul = [byte == 0 for byte in raw[:4]]
+    if nul in ([False, True, False, True], [True, False, True, False]):
+        return "it is saved as UTF-16; re-save it as UTF-8"
+    return None
+
+
+def _loads_settings_json(text: str) -> Any:
+    """``json.loads`` of a hand-edited file, with ONE leading UTF-8 byte-order mark dropped.
+
+    PowerShell 5.1's ``Set-Content -Encoding UTF8`` and many Windows editors
+    prepend U+FEFF, which ``json.loads`` refuses. Only one is dropped: a second is
+    not a byte-order mark and the parse refuses it.
+    """
+    return json.loads(text.removeprefix("\ufeff"))
 
 
 def _plain_path(path: str) -> str:
