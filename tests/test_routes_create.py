@@ -10,6 +10,7 @@ in-flight delete holds.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import os
@@ -25,8 +26,11 @@ from tests.routes_helpers import (  # noqa: F401
     _BASE,
     _make_client,
     _never_touch_the_real_state,
+    _NoopState,
     _redirect_state,
 )
+from harness import use_dashboard_state
+from kiro_crew.testing.wait import default_timeout
 
 # ── symlink containment, state normalization, create pre-checks ──────────────
 #
@@ -489,6 +493,126 @@ def _maintenance_loader(service):
     return _Loader
 
 
+def _use_autonudge(monkeypatch, service) -> None:
+    """Serve *service* as both AutoNudge doors the seam opens.
+
+    Both at their host module, where ``ctx.chat_slots`` reads them when it runs:
+    ``AutoNudgeService.maintenance_service()`` for ``nudge_maintenance`` (the orphan
+    cleanup) and ``get_instance()`` for ``nudges()`` (every other loop lookup).
+    """
+    monkeypatch.setattr("kiro_crew.autonudge.AutoNudgeService", _maintenance_loader(service))
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: service)
+
+
+class _SavedTranscripts:
+    """``state.conversation_log``: the saved transcripts under *slot_keys* record this app.
+
+    The seam's maintenance view counts a loop as this app's when its slot is a live one
+    of this app's, or, for a key with no live slot on entry, when the transcript saved
+    under it records this app as its owner.
+    """
+
+    def __init__(self, *slot_keys: str) -> None:
+        from kiro_crew.dashboard.chat_utils import _history_key_for
+
+        self._ours = {_history_key_for(key) for key in slot_keys}
+
+    def get_metadata(self, history_key):
+        return {"app": routes.APP_NAME} if history_key in self._ours else {}
+
+    def read_messages(self, _history_key):
+        return []
+
+
+class _RecordedSlots(dict):
+    """``state._slots``, recording every removal and write made after it was built."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.writes: list[tuple[str, object]] = []
+
+    def __setitem__(self, key, value) -> None:
+        self.writes.append(("set", key))
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key) -> None:
+        self.writes.append(("del", key))
+        super().__delitem__(key)
+
+    def pop(self, key, *default):
+        self.writes.append(("pop", key))
+        return super().pop(key, *default)
+
+    def popitem(self):
+        self.writes.append(("popitem", None))
+        return super().popitem()
+
+    def setdefault(self, key, default=None):
+        self.writes.append(("setdefault", key))
+        return super().setdefault(key, default)
+
+    def update(self, *args, **kwargs) -> None:
+        self.writes.append(("update", None))
+        super().update(*args, **kwargs)
+
+    def clear(self) -> None:
+        self.writes.append(("clear", None))
+        super().clear()
+
+
+def _record_closes(monkeypatch) -> list[str]:
+    """The gateway's slot close (``chat_handlers.close_slot``), which the seam's
+    ``archive`` runs: records each key it closes and pops it, as the real close does."""
+    closed: list[str] = []
+
+    async def _close(state, _slot, key):
+        closed.append(key)
+        state._slots.pop(key, None)
+
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _close)
+    return closed
+
+
+def _short_cancel_wait(monkeypatch) -> None:
+    """Shorten the seam's bounded wait for a cancelled turn (``TURN_CANCEL_WAIT_SECS``).
+
+    Only for a turn that cannot end during the wait (:func:`_a_turn_that_outlives_its_cancel`):
+    the wait then always ends by timing out, whatever its length, so this changes how
+    long the test takes and nothing it observes.
+    """
+    monkeypatch.setattr("kiro_crew.apps.chat_slot_sdk.TURN_CANCEL_WAIT_SECS", 0.05)
+
+
+@contextlib.asynccontextmanager
+async def _a_turn_that_outlives_its_cancel(on_cancel):
+    """A real worker turn that suppresses every cancel until the test lets it end.
+
+    *on_cancel* runs inside the turn when it is cancelled, while the seam's archive is
+    waiting for it to end. Yields ``(task, cancels)``; leaving the block releases the
+    turn and waits (bounded) for it to finish.
+    """
+    release = asyncio.Event()
+    started = asyncio.Event()
+    cancels: list[str] = []
+
+    async def _turn() -> None:
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancels.append("cancelled")
+                on_cancel()
+
+    task = asyncio.ensure_future(_turn())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=default_timeout())
+        yield task, cancels
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=default_timeout())
+
+
 @pytest.mark.asyncio
 async def test_create_cleanup_removes_a_fully_orphaned_execution_loop(tmp_path, monkeypatch):
     """An empty index has an app-owned recovery path for a durable orphan."""
@@ -512,11 +636,14 @@ async def test_create_cleanup_removes_a_fully_orphaned_execution_loop(tmp_path, 
     class _State:
         def __init__(self):
             self.slot: object | None = orphan_slot_state
+            # The archive saves the worker's transcript as this app's.
+            self.conversation_log = _SavedTranscripts(orphan_slot)
 
         def get_slot(self, key):
             return self.slot if key == orphan_slot else None
 
-    state = _State()
+    # The seam's AutoNudge views read the gateway's dashboard state.
+    state = use_dashboard_state(_State())
 
     class _Svc:
         def list_all(self):
@@ -543,8 +670,7 @@ async def test_create_cleanup_removes_a_fully_orphaned_execution_loop(tmp_path, 
 
     stop_reasons: list[str | None] = []
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
+    _use_autonudge(monkeypatch, service)
     monkeypatch.setattr(routes, "_teardown_worker_slot", _teardown)
     routes._save_index({})
     assert routes._reserve_pending_dispatch("/new/spec", "spec-builder-n-deadbeef", "n") == ""
@@ -582,11 +708,13 @@ async def test_create_cleanup_rechecks_a_slot_materialized_while_its_loop_quiesc
 
     class _State:
         slot = None
+        # No live slot on entry: the loop is this app's by its saved transcript.
+        conversation_log = _SavedTranscripts(orphan_slot)
 
         def get_slot(self, key):
             return self.slot if key == orphan_slot else None
 
-    state = _State()
+    state = use_dashboard_state(_State())
 
     class _Svc:
         def list_all(self):
@@ -611,8 +739,7 @@ async def test_create_cleanup_rechecks_a_slot_materialized_while_its_loop_quiesc
         return True
 
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
+    _use_autonudge(monkeypatch, service)
     monkeypatch.setattr(routes, "_teardown_worker_slot", _teardown)
     routes._save_index({})
 
@@ -660,13 +787,14 @@ async def test_create_cleanup_keeps_a_quiesced_loop_until_worker_archive_succeed
         return False
 
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
+    _use_autonudge(monkeypatch, service)
     monkeypatch.setattr(routes, "_teardown_worker_slot", _failed_archive)
     routes._save_index({})
+    # The live AutoNudge view below reads the gateway's state, where the worker is live.
+    state = use_dashboard_state(_State())
 
     with pytest.raises(RuntimeError, match="could not be archived"):
-        await routes._remove_orphaned_executions(_State())
+        await routes._remove_orphaned_executions(state)
 
     assert loop.active is False
     assert removed == []
@@ -677,10 +805,16 @@ async def test_create_cleanup_keeps_a_quiesced_loop_until_worker_archive_succeed
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mint", [False, True], ids=["free-key", "minted-key"])
-async def test_create_cleanup_puts_a_still_running_orphan_back_only_onto_a_free_key(
+async def test_create_cleanup_leaves_a_still_running_orphan_registered_and_never_overwrites(
     tmp_path, monkeypatch, mint
 ):
-    """A running orphan is put back, but never over a slot minted under its key after the pop."""
+    """A running orphan stays registered; a slot minted under its key meanwhile keeps the key.
+
+    The seam's archive cancels the orphan's turn and waits for it; a turn that outlives
+    the wait keeps its slot registered, open and untouched by any close, and the archive
+    answers False. The app never takes the slot out of the registry, so it never puts
+    one back: a slot that took the key while the cancel was waited for keeps it.
+    """
     _redirect_state(monkeypatch, tmp_path)
     orphan_slot = "spec-builder-s-1234abcd"
     loop = types.SimpleNamespace(
@@ -690,17 +824,17 @@ async def test_create_cleanup_puts_a_still_running_orphan_back_only_onto_a_free_
         message=f"{routes._EXECUTION_HANDOFF_PREFIX}s'. Continue.",
         stop_sentinel_path=str(tmp_path / "old-spec" / "STOP"),
     )
-    task = types.SimpleNamespace(done=lambda: False)
-    orphan = types.SimpleNamespace(key=orphan_slot, _app=routes.APP_NAME, running=True, task=task)
+    orphan = types.SimpleNamespace(key=orphan_slot, _app=routes.APP_NAME, running=True, task=None)
     minted = types.SimpleNamespace(key=orphan_slot, _app=None)
+    slots = _RecordedSlots({orphan_slot: orphan})
 
     class _State:
-        _slots = {orphan_slot: orphan}
+        _slots = slots
 
         def get_slot(self, key):
             return self._slots.get(key)
 
-    state = _State()
+    state = use_dashboard_state(_State())
 
     class _Svc:
         def list_all(self):
@@ -716,22 +850,116 @@ async def test_create_cleanup_puts_a_still_running_orphan_back_only_onto_a_free_
         async def remove(self, loop_id, *, stop_reason=""):
             raise AssertionError("the loop is kept while its worker runs")
 
-    async def _pop_then_mint(*_args, **_kwargs):
-        state._slots.pop(orphan_slot)
+    def _mint_while_the_cancel_is_waited_for() -> None:
         if mint:
-            state._slots[orphan_slot] = minted
-        return True
+            slots[orphan_slot] = minted
 
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
-    monkeypatch.setattr(routes, "_teardown_worker_slot", _pop_then_mint)
+    _use_autonudge(monkeypatch, service)
+    closed = _record_closes(monkeypatch)
+    _short_cancel_wait(monkeypatch)
     routes._save_index({})
 
-    with pytest.raises(RuntimeError, match="still running"):
-        await routes._remove_orphaned_executions(state)
+    async with _a_turn_that_outlives_its_cancel(_mint_while_the_cancel_is_waited_for) as (
+        task,
+        cancels,
+    ):
+        orphan.task = task
+        with pytest.raises(RuntimeError, match="still running"):
+            await routes._remove_orphaned_executions(state)
+        assert not task.done(), "the worker's turn ended; the case needs one that outlives it"
 
+    assert cancels == ["cancelled"], "the archive did not cancel the orphan's turn"
     assert state._slots[orphan_slot] is (minted if mint else orphan)
+    # The only registry write is the test's own mint: the app neither popped the orphan
+    # nor put it (back) under the key.
+    assert slots.writes == ([("set", orphan_slot)] if mint else []), slots.writes
+    assert closed == [], "a slot whose turn still runs was closed"
+
+
+@pytest.mark.asyncio
+async def test_create_cleanup_keeps_a_still_running_orphan_registered_for_a_tag_delete(
+    tmp_path, monkeypatch
+):
+    """A tag deleted while the orphan's cancelled turn is waited for stays off it.
+
+    A tag delete strips the slots in ``_slots`` and in the close-in-flight registry. The
+    seam's archive keeps a slot whose turn outlives its cancel registered the whole time,
+    and the app never takes it out, so the delete reaches it there and no put-back can
+    bring the deleted id back.
+    """
+    from kiro_crew.dashboard.snapshot_commit import slots_with_a_close_in_flight
+
+    _redirect_state(monkeypatch, tmp_path)
+    orphan_slot = "spec-builder-s-1234abcd"
+    loop = types.SimpleNamespace(
+        id="orphan-loop",
+        active=True,
+        slot_key=orphan_slot,
+        message=f"{routes._EXECUTION_HANDOFF_PREFIX}s'. Continue.",
+        stop_sentinel_path=str(tmp_path / "old-spec" / "STOP"),
+    )
+    orphan = types.SimpleNamespace(
+        key=orphan_slot,
+        _app=routes.APP_NAME,
+        running=True,
+        task=None,
+        _queue=[],
+        _pending_steers=[],
+        _pending_synthesis=False,
+        tags=["doomed", "kept"],
+    )
+    slots = _RecordedSlots({orphan_slot: orphan})
+
+    class _State:
+        _slots = slots
+
+        def get_slot(self, key):
+            return self._slots.get(key)
+
+    state = use_dashboard_state(_State())
+
+    class _Svc:
+        def list_all(self):
+            return [loop]
+
+        def get_by_slot(self, key):
+            return loop if key == orphan_slot else None
+
+        async def deactivate_and_wait(self, loop_id, *, stopped_reason=None):
+            loop.active = False
+            return True
+
+        async def remove(self, loop_id, *, stop_reason=""):
+            raise AssertionError("the loop is kept while its worker runs")
+
+    reached: list[str] = []
+    registered_at_delete: list[bool] = []
+
+    def _delete_tag_during_the_wait() -> None:
+        registered_at_delete.append(state._slots.get(orphan_slot) is orphan)
+        for name, s in [*state._slots.items(), *slots_with_a_close_in_flight(state)]:
+            if "doomed" in s.tags:
+                s.tags = [t for t in s.tags if t != "doomed"]
+                reached.append(name)
+
+    service = _Svc()
+    _use_autonudge(monkeypatch, service)
+    closed = _record_closes(monkeypatch)
+    _short_cancel_wait(monkeypatch)
+    routes._save_index({})
+
+    async with _a_turn_that_outlives_its_cancel(_delete_tag_during_the_wait) as (task, _cancels):
+        orphan.task = task
+        with pytest.raises(RuntimeError, match="still running"):
+            await routes._remove_orphaned_executions(state)
+
+    assert registered_at_delete == [True], "the orphan was out of the registry during teardown"
+    assert reached == [orphan_slot], "the tag delete could not see the orphan"
+    assert state._slots[orphan_slot] is orphan
+    assert orphan.tags == ["kept"]
+    assert slots.writes == [], "the app took the orphan out of the registry or put it back"
+    assert closed == [], "a slot whose turn still runs was closed"
 
 
 @pytest.mark.asyncio
@@ -772,11 +1000,14 @@ async def test_create_cleanup_loads_durable_loops_when_autonudge_is_disabled(tmp
             yield offline
 
     class _State:
+        # No live slot: the loop is this app's by its saved transcript.
+        conversation_log = _SavedTranscripts(orphan_slot)
+
         def get_slot(self, _key):
             return None
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _Loader)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
+    monkeypatch.setattr("kiro_crew.autonudge.AutoNudgeService", _Loader)
     routes._save_index({})
 
     assert await routes._remove_orphaned_executions(_State()) == {orphan_slot}
@@ -893,8 +1124,7 @@ async def test_create_cleanup_archives_an_orphaned_direct_turn_without_a_loop(
         return True
 
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
+    _use_autonudge(monkeypatch, service)
     monkeypatch.setattr(routes, "_teardown_worker_slot", _teardown)
 
     assert await routes._remove_orphaned_executions(state) == {old_slot}
@@ -925,8 +1155,7 @@ async def test_create_cleanup_keeps_the_witness_when_orphan_archive_fails(tmp_pa
         return False
 
     service = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: service)
-    monkeypatch.setattr(routes, "_AutoNudgeService", _maintenance_loader(service))
+    _use_autonudge(monkeypatch, service)
     monkeypatch.setattr(routes, "_teardown_worker_slot", _failed_archive)
 
     with pytest.raises(RuntimeError, match="could not be archived"):
@@ -951,9 +1180,15 @@ def test_global_orphan_scan_ignores_an_unrelated_monitor_without_a_sentinel(tmp_
         def list_all(self):
             return [loop]
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: _Svc())
+    # The seam's view lists a loop only on a live slot of this app's.
+    use_dashboard_state(
+        _NoopState(types.SimpleNamespace(key=loop.slot_key, _app=routes.APP_NAME, task=None))
+    )
     routes._save_index({})
 
+    # The view hands the scan this loop, so the empty result is the scan's own rule.
+    assert routes._nudge_service().list_all() == [loop]
     assert routes._matching_execution_loops("", "", set(), include_orphans=True) == {}
 
 
@@ -977,11 +1212,17 @@ def test_restart_keeps_a_bad_slot_row_from_orphaning_its_durable_loop(
         def list_all(self):
             return [loop]
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: _Svc())
+    # The seam's view lists a loop only on a live slot of this app's.
+    use_dashboard_state(
+        _NoopState(types.SimpleNamespace(key=old_slot, _app=routes.APP_NAME, task=None))
+    )
     routes._save_index({"s": {"spec_dir": old_dir, "slot_key": raw_slot}})
 
     assert routes._OBSERVED_SLOT_KEYS == {}
     assert routes._SLOT_KEYS == {}
+    # The view hands the scan this loop, so the empty result is the scan's own rule.
+    assert routes._nudge_service().list_all() == [loop]
     assert routes._matching_execution_loops("", "", set(), include_orphans=True) == {}
 
 

@@ -41,7 +41,7 @@ from ..repository_git import (
     _repo_info,
     _rollback_worktree_if_ours,
 )
-from ..runtime import _dispatch_turn, _ensure_worker_slot
+from ..runtime import _dispatch_turn, _ensure_worker_slot, _title_slot
 from .dispatch_claims import (
     _bind_pending_dispatch_to_turn,
     _pending_dispatch_is_current,
@@ -477,13 +477,7 @@ async def _handle_create(request: web.Request) -> web.Response:
         # Do not auto-grant trust. The embedded chat exposes Approve / Trust / Reject,
         # while a backend TTL cannot be enforced once the page closes. Trust therefore
         # stays an explicit, auditable user choice in core's own mechanism.
-        try:
-            slot.title = f"Spec: {name}"
-            slot._titled = True
-            if hasattr(state, "push_slot_title"):
-                state.push_slot_title(slot.key, slot.title)
-        except Exception:
-            logger.debug("title set failed", exc_info=True)
+        _title_slot(state, slot, f"Spec: {name}")
 
         if not _pending_dispatch_is_current(creation_dispatch_claim):
             await _unwind_create()

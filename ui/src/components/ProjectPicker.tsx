@@ -1,5 +1,5 @@
 // ProjectPicker — one clean field + dropdown panel backed by GET /browse.
-// Shows recent projects (on the initial, empty-path browse) and a navigable
+// Shows recent projects (the host's GET /api/recent-projects) and a navigable
 // folder browser with a "Use this folder" action. Raw path typing is a
 // collapsed fallback, not the default (system-picker-style selection).
 import { useEffect, useState } from 'react'
@@ -26,15 +26,16 @@ export default function ProjectPicker({ value, onChange }: { value: string; onCh
   const [manual, setManual] = useState(false)
   const [atStart, setAtStart] = useState(true)
 
-  // Prime the recents list once, through React Query (repo `use-react-query`
-  // rule). Later navigation still updates `recents` locally, because each
-  // browse response carries a fresh list for the folder being viewed.
+  // The recents list, read once through React Query (repo `use-react-query`
+  // rule) from the dashboard's own list, which the host filters to existing,
+  // non-sensitive folders. A host that cannot answer leaves the list empty.
   const recentsQuery = useQuery({
-    queryKey: ['spec-builder', 'browse', ''],
-    queryFn: ({ signal }) => specApi.browse('', signal),
+    queryKey: ['spec-builder', 'recent-projects'],
+    queryFn: ({ signal }) => specApi.recentProjects(signal),
+    retry: false,
   })
   useEffect(() => {
-    if (recentsQuery.data) setRecents(recentsQuery.data.recents || [])
+    if (recentsQuery.data) setRecents(recentsQuery.data)
   }, [recentsQuery.data])
 
   // Navigation goes through a PATH-KEYED query rather than a manual fetch: with
@@ -51,7 +52,6 @@ export default function ProjectPicker({ value, onChange }: { value: string; onCh
     const d = navQuery.data
     if (!d || navPath === null) return
     setCwd(d.path); setParent(d.parent); setDirs(d.dirs || [])
-    if (d.recents) setRecents(d.recents)
   }, [navQuery.data, navPath])
   const loading = navQuery.isFetching
   const listFailed = navPath !== null && navQuery.isError && !loading

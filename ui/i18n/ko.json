@@ -150,6 +150,7 @@
           "active": "진행 중",
           "agent_working": "에이전트 처리 중",
           "an_agent_is_working": "에이전트가 처리하고 있습니다",
+          "archived": "보관됨",
           "filter_specs": "스펙 필터",
           "filter_specs_by_name": "이름으로 스펙 필터",
           "new_spec": "새 스펙",
@@ -215,11 +216,6 @@
         "detailOverflowMenu": {
           "more_actions": "추가 작업"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "보관됨"
       }
     }
   },

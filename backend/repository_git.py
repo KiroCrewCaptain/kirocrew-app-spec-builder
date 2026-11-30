@@ -1,27 +1,22 @@
 """Spec Builder's git adapters: the audited, sandboxed git spawn and the worktree helpers.
 
 Every git process this app runs against a user's repository goes through ``_git``, which
-records the invocation in SEL before spawning and the outcome after it. The worktree
-helpers create a spec's sibling worktree and branch, and roll them back while the
-request still owns the spec. From the rest of the backend this module imports only
-:mod:`repository` and :mod:`parsers`.
+records the invocation in the security event log before spawning and the outcome after
+it, and runs git through the backend SDK's ``run_sandboxed_async``. The worktree helpers
+create a spec's sibling worktree and branch, and roll them back while the request still
+owns the spec. From the rest of the backend this module imports only :mod:`repository`
+and :mod:`parsers`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import functools
 from pathlib import Path
 from typing import Any
 
+from ._host import run_sandboxed_async
 from .parsers import _redact
-from .repository import (
-    _audit_tool,
-    create_subprocess_limited,
-    logger,
-    sandboxed_spawn_argv,
-    shielded_prepare_off_loop,
-)
+from .repository import _audit_tool, logger
 
 # ── git / worktree helpers ────────────────────────────────────────────────────
 
@@ -29,71 +24,32 @@ from .repository import (
 #: rc returned when git could not be executed at all (not installed, or the
 #: sandbox refused the spawn). Distinct from git's own exit codes so a caller can
 #: tell "not a repo" (rc 128) from "no git here".
-#: How long to wait for a killed git process to actually exit before giving up
-#: on the reap and logging it. SIGKILL is not negotiable, so this only ever
-#: elapses when the process is stuck in an uninterruptible syscall.
-_GIT_HALT_SECS = 5.0
-
 _GIT_UNAVAILABLE = 127
 
-
-def _prepare_git_spawn(argv: list[str]) -> tuple[list[str], Any, str | None]:
-    """Build everything the sandboxed git spawn needs.
-
-    BLOCKING -- call via ``asyncio.to_thread``. Returns
-    ``(argv, env, cleanup_path)``. Still its own thread hop because
-    ``sandboxed_spawn_argv`` probes the sandbox host and writes the scrubbed-env
-    temp file; the resource limits are not built here, because
-    ``create_subprocess_limited`` applies them after exec.
-    """
-    sandbox_argv, env, cleanup = sandboxed_spawn_argv(argv)
-    return sandbox_argv, env, cleanup
-
-
-async def _halt_git(proc: Any, subcommand: str) -> None:
-    """Stop a git process this app spawned, and reap it.
-
-    Awaiting ``communicate()`` is the only thing that ties the child's lifetime to
-    the request. Drop that await -- gateway shutdown, a client disconnect, any
-    cancellation -- and git keeps running to completion detached from the handler
-    that asked for it. For a read-only subcommand that only wastes a process, but
-    ``worktree add`` MUTATES the user's repository: the worktree and branch appear
-    after the request they belonged to is gone, and nothing reports them.
-
-    kill() first and unconditionally, because it is synchronous: whatever happens to
-    this coroutine next, the mutation is already stopped. The reap is shielded for
-    the reason the kill is not -- the usual trigger here IS cancellation, and an
-    unshielded await would be cancelled at once, leaving behind the zombie it came
-    to collect.
-    """
-    if proc is None or proc.returncode is not None:
-        return
-    try:
-        proc.kill()
-    except (ProcessLookupError, OSError):
-        return  # already gone; nothing to reap
-    try:
-        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=_GIT_HALT_SECS))
-    except asyncio.TimeoutError:
-        logger.warning("git %s did not exit after kill", subcommand)
-    except ProcessLookupError:
-        pass
+#: The sandbox tier every git child runs at: the gateway's standard tier, the one
+#: the built-in's spawns used.
+_GIT_SANDBOX_MODE = "standard"
 
 
 async def _git(cwd: str, *args: str) -> tuple[int, str, str]:
     """Run a git command (argv exec, no shell) in *cwd*. Returns (rc, out, err).
 
-    Routed through ``sandboxed_spawn_argv`` with a scrubbed env and the resource
-    -limit preexec, mirroring ``git_coord._git``. The working directory here is
-    caller-supplied (and the branch name derives from a spec name), so this is
-    an agent-influenced spawn in the sense of the spawn-audit tripwire — it must
-    stay routed rather than being added to the benign allowlist.
+    Routed through the backend SDK's ``run_sandboxed_async`` at the standard tier:
+    the spawn is prepared off the event loop and shielded, the child gets the
+    scrubbed environment and the resource limits, and on a cancel (gateway
+    shutdown, a client disconnect) the child and its process group are killed and
+    reaped before the cancellation propagates. Awaiting the run is what ties git's
+    lifetime to the request: ``worktree add`` MUTATES the user's repository, and a
+    run detached from its handler would create a worktree and a branch after the
+    request they belonged to is gone. The working directory here is caller-supplied
+    (and the branch name derives from a spec name), so this is an agent-influenced
+    spawn and must stay routed through the sandbox.
 
-    Every invocation and every outcome is recorded in SEL through
-    ``_audit_tool``. A process this app spawns on the user's repository must be
-    reconstructable from the audit log: without it, a worktree create/remove left
-    no tool-invocation trail at all, only the app-level ``spec_worktree_*``
-    entries, which say nothing about what git actually ran or whether it failed.
+    Every invocation and every outcome is recorded in the security event log
+    through ``_audit_tool``. A process this app spawns on the user's repository must
+    be reconstructable from the audit log: without it, a worktree create/remove left
+    no trail at all, only the app-level ``spec_worktree_*`` entries, which say
+    nothing about what git actually ran or whether it failed.
     """
     subcommand = args[0] if args else ""
     # Off-loop because a critical audit is a synchronous write, and audit-or-deny:
@@ -105,53 +61,30 @@ async def _git(cwd: str, *args: str) -> tuple[int, str, str]:
         logger.warning("refusing to run git %s: invocation could not be audited", subcommand)
         return _GIT_UNAVAILABLE, "", "git unavailable: audit unavailable"
     try:
-        # Off-loop: the sandbox backend probe can shell out (subprocess.run) the
-        # first time it runs on a host, and it writes the scrubbed-env temp file.
-        # Neither is the cheap in-memory call it looks like.
-        argv, env, cleanup = await shielded_prepare_off_loop(
-            functools.partial(_prepare_git_spawn, ["git", "-C", cwd, *args])
+        result: Any = await run_sandboxed_async(
+            ["git", "-C", cwd, *args], mode=_GIT_SANDBOX_MODE
         )
-    except Exception as exc:
-        # Sandbox unavailable / argv build failure: report it, do not 500 the
-        # caller. Every caller already treats a non-zero rc as "not a git repo".
-        _audit_tool("error", subcommand, cwd, error=type(exc).__name__)
-        return _GIT_UNAVAILABLE, "", f"git unavailable: {type(exc).__name__}"
-    proc: Any = None
-    try:
-        # Limits are applied after exec by a shim, avoiding preexec_fn in the
-        # multithreaded gateway process.
-        proc = await create_subprocess_limited(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        out, err = await proc.communicate()
     except FileNotFoundError:
         # No git on this host. Browsing a folder calls _repo_info, so letting
         # this propagate turned the project picker's first request into an HTTP
         # 500 on any machine without git installed — the app is usable without
         # it (the worktree option simply isn't offered), so degrade instead.
-        # (the finally below removes the temp env file)
         _audit_tool("error", subcommand, cwd, error="FileNotFoundError")
         return _GIT_UNAVAILABLE, "", "git is not installed"
-    except BaseException as exc:  # spawn failure, cancellation, timeout
+    except Exception as exc:
+        # Sandbox unavailable, argv build or spawn failure: report it, do not 500
+        # the caller. Every caller already treats a non-zero rc as "not a git repo".
         _audit_tool("error", subcommand, cwd, error=type(exc).__name__)
-        await _halt_git(proc, subcommand)
+        return _GIT_UNAVAILABLE, "", f"git unavailable: {type(exc).__name__}"
+    except BaseException as exc:  # cancellation: the SDK has killed and reaped git
+        _audit_tool("error", subcommand, cwd, error=type(exc).__name__)
         raise
-    finally:
-        if cleanup:
-            # Off-loop too: same class as the probe above, and this one runs on
-            # EVERY git call. Shielded so a cancelled turn still removes the
-            # temp env file (it holds the scrubbed environment) instead of
-            # leaking it into the user's temp dir.
-            await asyncio.shield(asyncio.to_thread(_unlink_quietly, cleanup))
-    rc = proc.returncode or 0
+    rc = result.returncode or 0
     _audit_tool("success" if rc == 0 else "failure", subcommand, cwd, rc=rc)
     return (
         rc,
-        out.decode(errors="replace").strip(),
-        err.decode(errors="replace").strip(),
+        (result.stdout or b"").decode(errors="replace").strip(),
+        (result.stderr or b"").decode(errors="replace").strip(),
     )
 
 
@@ -173,17 +106,6 @@ async def _repo_info(path: str) -> dict:
             base = cand
             break
     return {"is_git": True, "root": root, "branch": branch, "default_base": base or branch}
-
-
-def _unlink_quietly(path: str) -> None:
-    """Remove a file, ignoring absence and errors.
-
-    BLOCKING -- call via ``asyncio.to_thread``.
-    """
-    try:
-        Path(path).unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 async def _rollback_worktree_if_ours(

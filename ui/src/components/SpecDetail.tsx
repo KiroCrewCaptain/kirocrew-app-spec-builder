@@ -788,15 +788,19 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
               project set (_ensure_worker_slot); /api/chat would create it bare,
               so an approved tool would run in the gateway's directory instead of
               the project. Waiting for detail guarantees our endpoint got there
-              first. */}
+              first. A key the backend cannot show to be this app's (a spec
+              whose worktree is gone, with no slot of ours under it) gets no
+              chat at all: it may hold another app's or a person's session. */}
           {detail
-            ? (
-              <ChatColumn
-                name={name}
-                slotKey={detail.slot_key}
-                onSend={(msg, meta) => messageMutation.mutateAsync({ msg, meta })}
-              />
-            )
+            ? detail.chat_slot_owned === false
+              ? null
+              : (
+                <ChatColumn
+                  name={name}
+                  slotKey={detail.slot_key}
+                  onSend={(msg, meta) => messageMutation.mutateAsync({ msg, meta })}
+                />
+              )
             : <ChatColumnSkeleton />}
         </div>
       </section>

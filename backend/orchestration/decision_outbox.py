@@ -24,7 +24,7 @@ from ..decisions import (
 )
 from ..parsers import _decision_key
 from ..repository import _pin_legacy_slot_identity, _touch_spec
-from ..runtime import _dispatch_turn, _reserve_slot_turn
+from ..runtime import _dispatch_turn, _reserve_slot_turn, _track_task, _transcript_rows
 from .dispatch_claims import (
     _bind_pending_dispatch_to_turn,
     _pending_dispatch_is_current,
@@ -40,6 +40,16 @@ from .turn_guard import (
 )
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
+
+#: The app's process-local outbox claims, each keyed by ``(directory key, delivery
+#: id)``: the deliveries in flight, and those the model consumed whose ledger
+#: finalization has not landed yet. Directory scope matters because aliases use
+#: different slots for the same files; durable status stays with the decision
+#: ledger. Held in this module, not on the gateway's dashboard state, which is not
+#: this app's to extend (``repository._DUPLICATE_RECOVERY_STATE`` is held the same
+#: way). Touched only on the gateway event loop.
+_DELIVERIES_INFLIGHT: set[tuple[str, str]] = set()
+_DELIVERIES_CONSUMED: set[tuple[str, str]] = set()
 
 
 def _row_carries_delivery_id(row: Any, delivery_id: str) -> bool:
@@ -84,20 +94,10 @@ async def _deliver_pending_decision(
     delivery_id = pending.get("delivery_id", "")
     if not delivery_id:
         return False
-    # The app's process-local outbox claims, keyed by directory + delivery and held
-    # on the dashboard state, which declares neither set: the app creates both on
-    # first use. Directory scope matters because aliases use different slots for
-    # the same files; durable status stays with the decision ledger. A consumed
-    # claim whose ledger finalization failed stays blocked from redispatch while a
-    # later detail poll retries that write.
-    inflight = getattr(state, "_spec_decision_deliveries_inflight", None)
-    if not isinstance(inflight, set):
-        inflight = set()
-        state._spec_decision_deliveries_inflight = inflight
-    consumed_claims = getattr(state, "_spec_decision_deliveries_consumed", None)
-    if not isinstance(consumed_claims, set):
-        consumed_claims = set()
-        state._spec_decision_deliveries_consumed = consumed_claims
+    # A consumed claim whose ledger finalization failed stays blocked from
+    # redispatch while a later detail poll retries that write.
+    inflight = _DELIVERIES_INFLIGHT
+    consumed_claims = _DELIVERIES_CONSUMED
     inflight_key = (_decision_key(spec_dir), delivery_id)
     if inflight_key in inflight:
         # Consumption is irreversible even when the following ledger write fails.
@@ -142,11 +142,12 @@ async def _deliver_pending_decision(
         return False
     pending = fresh_pending
     durable_relay_started = pending.get("status") == "relayed"
-    already_relayed = False
-    for row in getattr(slot, "messages", []) or []:
-        if _row_carries_delivery_id(row, delivery_id):
-            already_relayed = True
-            break
+    # The slot's rows through the seam (the live ones, else the saved transcript):
+    # a restored row proves the user-facing append already happened.
+    already_relayed = any(
+        _row_carries_delivery_id(row, delivery_id)
+        for row in await _transcript_rows(state, str(getattr(slot, "key", "")))
+    )
     still_current = await _pending_decision_is_current(spec_dir, pending)
     if still_current is not True:
         if still_current is False and not (durable_relay_started or already_relayed):
@@ -261,8 +262,7 @@ async def _deliver_pending_decision(
             inflight.discard(inflight_key)
 
     def _track_settlement(settlement: asyncio.Task[None]) -> None:
-        state._background_tasks.add(settlement)
-        settlement.add_done_callback(state._background_tasks.discard)
+        _track_task(state, settlement)
 
     async def _on_irreversibly_consumed() -> None:
         nonlocal settlement_started
@@ -304,10 +304,9 @@ async def _deliver_pending_decision(
 
         _track_settlement(asyncio.create_task(_settle_after_turn()))
 
-    if turn_reservation is not None:
-        # No await between releasing the reservation and publishing the real task,
-        # so an ordinary turn starter cannot observe an idle slot in this handoff.
-        slot.task = None
+    # The seam releases the reservation and publishes the real task in one
+    # synchronous step, so an ordinary turn starter cannot observe an idle slot in
+    # this handoff.
     turn = _dispatch_turn(
         state,
         slot,
@@ -320,6 +319,7 @@ async def _deliver_pending_decision(
         message_is_typed=False,
         on_consumed=_on_consumed,
         on_irreversibly_consumed=_on_irreversibly_consumed,
+        reservation=turn_reservation,
     )
     if dispatch_claim:
         _bind_pending_dispatch_to_turn(dispatch_claim, slot, turn)
@@ -353,8 +353,7 @@ async def _deliver_pending_decision(
                 return
 
         release = asyncio.create_task(_release_if_turn_chain_ends_unconsumed())
-        state._background_tasks.add(release)
-        release.add_done_callback(state._background_tasks.discard)
+        _track_task(state, release)
     elif not watched_turns:
         # Test doubles and defensive dispatch failures may not return a task. A
         # synchronous consumption report owns cleanup through its watcher; without

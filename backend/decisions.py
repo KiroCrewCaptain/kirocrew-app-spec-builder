@@ -11,14 +11,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from ._host import (
-    atomic_write,
-    bound,
-    config_dir,
-    open_file_no_reparse,
-    readonly_dirs_seam,
-    sdk_level,
-)
+from ._host import atomic_write, config_dir, open_file_no_reparse
 from .parsers import (
     _MAX_DECISION_PROMPT,
     _clean_str,
@@ -39,20 +32,8 @@ logger = logging.getLogger("kirocrew.app.spec-builder")
 _DECISIONS_PATH: Path | None = None
 
 
-#: The App Kit seam level whose ``agentReadOnlyDirs`` fences this app's ``trust/``.
-READONLY_DIRS_SDK_LEVEL = 7
 #: The record's file name, at either location.
 _DECISIONS_LEAF = "spec-builder-decisions.json"
-
-
-def _host_fences_trust_dir() -> bool:
-    """Whether this host fences the ``trust/`` that ``app.json`` declares read-only.
-
-    The level and the seam itself, both: every seam of the level-7 batch reports the
-    same level, so a nightly can report 7 before ``agentReadOnlyDirs`` is in it, and
-    moving the record there would leave it writable by any agent.
-    """
-    return sdk_level(bound()) >= READONLY_DIRS_SDK_LEVEL and readonly_dirs_seam()
 
 
 def _decisions_path() -> Path:
@@ -70,29 +51,24 @@ def _decisions_path() -> Path:
         directory redirected every read and write this backend makes, because it
         opens the path directly.
 
-    On a host that fences ``agentReadOnlyDirs`` (App Kit level 7 with that seam in it,
-    :func:`_host_fences_trust_dir`) the record is in this app's data directory, under
-    ``trust/``, which ``app.json`` declares there: the host refuses agent file-tool
-    writes under it, seals it read-only in every sandbox mode with its parents guarded
-    against rename, and refuses a spawn over a link on the way to it. Any other host
-    ignores that key, so there the record stays where the built-in kept it, under the
-    data home's ``trust/`` (the SEL trust root), which such a host gates as a whole.
+    The record is in this app's data directory, under ``trust/``, which ``app.json``
+    declares in ``agentReadOnlyDirs``. Every host at the App Kit level this app
+    requires fences it: the host refuses agent file-tool writes under it, seals it
+    read-only in every sandbox mode with its parents guarded against rename, and
+    refuses a spawn over a link on the way to it.
     """
     if _DECISIONS_PATH is not None:
         return _DECISIONS_PATH
-    if _host_fences_trust_dir():
-        return config_dir() / "apps" / "spec-builder" / "data" / "trust" / _DECISIONS_LEAF
-    return config_dir() / "trust" / _DECISIONS_LEAF
+    return config_dir() / "apps" / "spec-builder" / "data" / "trust" / _DECISIONS_LEAF
 
 
 def _legacy_decisions_path() -> Path | None:
-    """The built-in's location when the record has moved from it, else ``None``.
+    """Where the built-in kept the record (the data home's ``trust/``), else ``None``.
 
-    ``None`` on an older host (the record is still there) and while a test or caller
-    has pointed :data:`_DECISIONS_PATH` elsewhere, so a redirected record never reads
-    the real host's.
+    ``None`` while a test or caller has pointed :data:`_DECISIONS_PATH` elsewhere, so
+    a redirected record never reads the real host's.
     """
-    if _DECISIONS_PATH is not None or not _host_fences_trust_dir():
+    if _DECISIONS_PATH is not None:
         return None
     return config_dir() / "trust" / _DECISIONS_LEAF
 
@@ -118,6 +94,10 @@ def _move_legacy_decisions(path: Path) -> str | None:
     if legacy is None:
         return None
     raw: str | None = None
+    # The backend SDK's no-reparse open, not its ``read_bytes_nofollow``: the old
+    # record sits in the data home's gated ``trust/``, which that gate refuses as a
+    # sensitive path, so the open settles the final name itself and the descriptor
+    # is checked below.
     try:
         fd = open_file_no_reparse(legacy, nonblocking=True)
     except FileNotFoundError:

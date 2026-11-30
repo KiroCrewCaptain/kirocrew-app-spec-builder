@@ -23,6 +23,7 @@ from ..repository import (
     _observed_slot_keys_for_dir,
     _unindexed_observed_slot_keys,
 )
+from ..runtime import _live_slot
 from .execution_state import (
     _exec_loop_active_for_slot,
     _exec_loop_id_for_slot,
@@ -312,7 +313,7 @@ class _ExecutionStopCapture(dict[str, str | None]):
         slots: list[Any] = []
         if state is not None:
             for slot_key in self:
-                slot = state.get_slot(slot_key)
+                slot = _live_slot(state, slot_key)
                 if slot is not None and slot not in slots:
                     slots.append(slot)
         if own_slot is not None and own_slot not in slots:

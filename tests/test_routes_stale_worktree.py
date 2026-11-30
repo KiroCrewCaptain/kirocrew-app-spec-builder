@@ -8,6 +8,7 @@ served for a missing worktree, and Delete still works.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -53,9 +54,11 @@ class _State:
     def get_slot(self, key):
         return self._slots.get(key)
 
-    def get_or_create_slot(self, name, app=""):
+    def get_or_create_slot(self, name, app="", **_kwargs):
+        # As the gateway's registry does: the asking app is stamped on the new slot.
         slot = _Slot()
         slot.key = name
+        slot._app = app
         self._slots[name] = slot
         return slot
 
@@ -106,12 +109,12 @@ def _break(mode: str, repo: Path, wt: Path) -> None:
 
 
 async def _fetch(client, monkeypatch):
-    import kiro_crew.dashboard.chat_persistence as persistence
+    async def _closed(state, _slot, key):
+        # The gateway's close, which the chat slot seam's archive runs: it drops the
+        # slot from the registry and writes nothing here.
+        state._slots.pop(key, None)
 
-    async def _archived(*_a, **_k):
-        return None
-
-    monkeypatch.setattr(persistence, "save_slot_off_loop", _archived)
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _closed)
     client.app["state"] = _State()
     await client.start_server()
 
@@ -139,6 +142,8 @@ async def test_list_and_detail_report_why_a_spec_is_stale(tmp_path, monkeypatch,
     assert listed["specs"][0]["stale"] == stale
     assert detail.status == 200, "detail must be served, not a 409 blaming another app"
     assert body["stale"] == stale
+    # An intact or branch-changed spec opens its worker slot, so its chat mounts.
+    assert body["chat_slot_owned"] is (stale != "worktree_missing")
 
 
 @pytest.mark.asyncio
@@ -167,8 +172,24 @@ def test_a_detached_head_is_not_reported_as_a_branch_change(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["another-app", ""])
 async def test_a_missing_worktree_still_refuses_a_foreign_slot(tmp_path, monkeypatch, owner):
-    """Ownership is checked BEFORE the missing-worktree branch: serving 200 would hand
-    the SPA a slot_key that belongs to another app (or to an unscoped main-chat tab)."""
+    """A foreign slot under the spec's key (another app's, or an unscoped main-chat
+    tab) is never read, repointed or taken over for a missing worktree.
+
+    The chat slot seam answers only this app's own slots, so with the worktree gone,
+    where no slot is opened, a foreign slot reads exactly as no slot: the detail is
+    served without anything of it (no running flag, no transcript counters), and it
+    says the key names no slot of this app's, so the page mounts no chat on it.
+    """
+
+    async def _nothing_restored(*_a, **_k):
+        # The gateway's transcript restore: the seam asks it for a key that holds a
+        # slot which is not this app's, and this state is a fake it cannot read.
+        return None
+
+    monkeypatch.setattr(
+        "kiro_crew.dashboard.chat_persistence.rehydrate_slot_from_history_async",
+        _nothing_restored,
+    )
     client = _make_client(monkeypatch, tmp_path)
     repo, wt, _spec_dir = _worktree_spec(tmp_path)
     _break("worktree_removed", repo, wt)
@@ -177,14 +198,24 @@ async def test_a_missing_worktree_still_refuses_a_foreign_slot(tmp_path, monkeyp
     foreign._app = owner
     foreign.key = routes._slot_key("demo")
     foreign.project = "/elsewhere"
+    # Mid-turn, with a transcript: anything read from it would show in the detail.
+    foreign.running = True
+    foreign.messages = [{"role": "user", "content": "their private request", "ts": ""}]
     client.app["state"]._slots[foreign.key] = foreign
     try:
         resp = await client.get(f"{_BASE}/specs/demo")
         body = await resp.json()
     finally:
         await client.close()
-    assert resp.status == 409
-    assert body["code"] == "slot_owned_by_another_app"
+    # By design: the seam cannot tell a foreign slot from none here, so the detail of
+    # the missing worktree is served (it was a 409 slot_owned_by_another_app).
+    assert resp.status == 200
+    assert body["stale"] == "worktree_missing"
+    assert body["chat_slot_owned"] is False, "the page would mount its chat on a foreign key"
+    assert body["running"] is False, "the foreign slot's running turn was reported"
+    assert body["context"]["turns"] == 0, "the foreign slot's transcript was read"
+    assert "their private request" not in json.dumps(body)
+    assert client.app["state"]._slots[foreign.key] is foreign, "the foreign slot was replaced"
     assert foreign.project == "/elsewhere", "the foreign slot was repointed"
     assert foreign._app == owner, "the foreign slot was taken over"
 
@@ -202,6 +233,7 @@ async def test_a_missing_worktree_reads_our_slot_without_scoping_or_creating_one
         none_yet = await client.get(f"{_BASE}/specs/demo")
         assert none_yet.status == 200
         assert state._slots == {}, "a stale spec must not materialize a worker slot"
+        assert (await none_yet.json())["chat_slot_owned"] is False, "no slot of ours to chat in"
 
         ours = _Slot()
         ours.key = routes._slot_key("demo")
@@ -213,4 +245,5 @@ async def test_a_missing_worktree_reads_our_slot_without_scoping_or_creating_one
         await client.close()
     assert owned.status == 200
     assert body["slot_key"] == ours.key
+    assert body["chat_slot_owned"] is True
     assert ours.project == "/kept", "the slot was rescoped onto a directory that no longer exists"

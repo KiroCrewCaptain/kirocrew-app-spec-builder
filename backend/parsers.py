@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import functools
 import hashlib
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import _host
+from ._host import iter_fence_spans
 
 if TYPE_CHECKING:
     from markdown_it import MarkdownIt
@@ -22,17 +24,8 @@ if TYPE_CHECKING:
 #: caller) that sets it False forces the fail-closed path.
 _HAS_SECURITY: bool | None = None
 
-#: The gateway's own fence scanner for long ``tasks.md`` files (pure, no policy).
-iter_fence_spans = _host.iter_fence_spans
-
-if _host.host_is_sensitive_path is not None:
-    is_sensitive_path = _host.host_is_sensitive_path
-else:
-
-    def is_sensitive_path(path: str) -> bool:  # type: ignore[misc]
-        """Fail closed when path sensitivity cannot be determined."""
-        return True
-
+# ``iter_fence_spans`` is the gateway's own fence scanner for long ``tasks.md``
+# files (backend SDK; pure, no policy); ``None`` without the SDK.
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 # ``\Z``, not ``$``: ``$`` also matches before a trailing newline, which would then reach
@@ -52,6 +45,62 @@ def _known_status(value: object) -> str:
     """The stored status if this app recognises it, else "planning"."""
     text = str(value or "")
     return text if text in _VALID_STATUSES else "planning"
+
+
+# ── hand-edited files and path spellings ───────────────────────────────────
+
+
+#: Wide byte-order marks a Windows editor leaves on a redirected file (PowerShell
+#: 5.1's ``>`` and ``Out-File`` default to UTF-16LE with a mark). Longest first: a
+#: UTF-32LE mark begins with the UTF-16LE one.
+_WIDE_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "UTF-32"),
+    (codecs.BOM_UTF32_BE, "UTF-32"),
+    (codecs.BOM_UTF16_LE, "UTF-16"),
+    (codecs.BOM_UTF16_BE, "UTF-16"),
+)
+
+
+def _settings_encoding_problem(raw: bytes) -> str | None:
+    """The repair a user should make when *raw* is UTF-16 or UTF-32 text, else ``None``.
+
+    A wide byte-order mark names its family; without one, ASCII text saved as
+    UTF-16 shows as alternating NUL bytes in its first four. The words are the
+    ones Kiro Crew uses for its own hand-edited JSON files, so the log line reads
+    the same for this app's ``settings.json``.
+    """
+    for mark, family in _WIDE_BYTE_ORDER_MARKS:
+        if raw.startswith(mark):
+            return f"it is saved as {family}; re-save it as UTF-8"
+    nul = [byte == 0 for byte in raw[:4]]
+    if nul in ([False, True, False, True], [True, False, True, False]):
+        return "it is saved as UTF-16; re-save it as UTF-8"
+    return None
+
+
+def _loads_settings_json(text: str) -> Any:
+    """``json.loads`` of a hand-edited file, with ONE leading UTF-8 byte-order mark dropped.
+
+    PowerShell 5.1's ``Set-Content -Encoding UTF8`` and many Windows editors
+    prepend U+FEFF, which ``json.loads`` refuses. Only one is dropped: a second is
+    not a byte-order mark and the parse refuses it.
+    """
+    return json.loads(text.removeprefix("\ufeff"))
+
+
+def _plain_path(path: str) -> str:
+    """*path* without Windows' extended-length ``\\\\?\\`` prefix. Lexical only.
+
+    ``\\\\?\\UNC\\host\\share`` folds to ``\\\\host\\share`` and
+    ``\\\\?\\C:\\x`` to ``C:\\x``; any other spelling is returned unchanged.
+    One ``realpath`` can keep the prefix while another does not, and the lone prefix
+    would then read as a containment escape.
+    """
+    if isinstance(path, str) and path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    if isinstance(path, str) and path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 # ── redaction ──────────────────────────────────────────────────────────────

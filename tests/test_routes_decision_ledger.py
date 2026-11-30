@@ -1,9 +1,10 @@
 """Route tests: the decision ledger store.
 
-Where the ledger lives (on the security keystone, outside the agent-writable
-index and the app's state dir), how a torn, unreadable, undecodable or full file
-is treated, how its key is derived from the directory, and how delete and create
-clear or keep a directory's recorded answers.
+Where the ledger lives (in the ``trust/`` directory the app declares read-only to
+agents, outside the agent-writable index and the app's state dir, with the
+built-in's record on the security keystone moved there once), how a torn,
+unreadable, undecodable or full file is treated, how its key is derived from the
+directory, and how delete and create clear or keep a directory's recorded answers.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import inspect
 import json
 import os
 import textwrap
+import types
 from pathlib import Path
 
 import pytest
@@ -168,11 +170,12 @@ def test_the_decision_ledger_is_not_in_the_agent_writable_index():
         "~/.kirocrew/trust",
     ],
 )
-def test_the_decision_ledger_is_on_the_security_keystone(path):
-    """Read+write keystone, like the Notes vault registry and the Ops Mission
-    Control policy: app-owned, not a secret, but forging or erasing it defeats the
-    app's safety property, so the agent must not reach it through the file tools
-    (the shell is confined by the OS sandbox, not by a matcher over command text).
+def test_the_built_ins_ledger_location_is_on_the_security_keystone(path):
+    """Where the built-in kept the record, which the one-time move still reads: a
+    read+write keystone, like the Notes vault registry and the Ops Mission Control
+    policy: app-owned, not a secret, but forging or erasing it defeats the app's
+    safety property, so the agent must not reach it through the file tools (the
+    shell is confined by the OS sandbox, not by a matcher over command text).
 
     The PARENT is gated too. Under this app's own state dir it was not: a directory
     below ``workspace/`` is not a sensitive path, so one ``ln -s`` naming it
@@ -198,94 +201,88 @@ def test_the_ledger_is_not_under_the_apps_own_state_dir(tmp_path, monkeypatch):
     assert (tmp_path / "state") not in path.parents, path
     from kiro_crew import security
 
-    # Write-fenced at either location: the keystone's ``trust/`` on an older host, the
-    # app's declared read-only ``trust/`` on a host that fences ``agentReadOnlyDirs``.
+    # Write-fenced: the app's declared read-only ``trust/``, which every host at the
+    # App Kit level this app requires fences.
     assert security.is_sensitive_write_path(str(path))
     assert security.is_sensitive_write_path(str(path.parent))
 
 
 def test_the_app_declares_the_ledger_directory_read_only_to_agents():
-    """On a level-7 host the fence is the app's own declaration, so the manifest carries it."""
+    """The fence is the app's own declaration, so the manifest carries it."""
     manifest = json.loads(
         (Path(__file__).resolve().parents[1] / "app.json").read_text(encoding="utf-8")
     )
     assert manifest["agentReadOnlyDirs"] == ["trust"]
 
 
-def _level_seven_home(monkeypatch, tmp_path):
-    """A level-7 host with ``agentReadOnlyDirs``, data home *tmp_path*: (old path, new path)."""
+#: The record's location under a data home: the declared read-only directory.
+_DECLARED_LEDGER = Path("apps") / "spec-builder" / "data" / "trust" / "spec-builder-decisions.json"
+#: Where the built-in kept it under a data home, read once by the move.
+_BUILT_IN_LEDGER = Path("trust") / "spec-builder-decisions.json"
+
+
+def _default_home(monkeypatch, tmp_path):
+    """The record at its default location under data home *tmp_path*: (old path, new path)."""
     from backend import decisions
 
     monkeypatch.setattr(routes, "_DECISIONS_PATH", None)
     monkeypatch.setattr(decisions, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(decisions, "sdk_level", lambda _ctx: decisions.READONLY_DIRS_SDK_LEVEL)
-    monkeypatch.setattr(decisions, "readonly_dirs_seam", lambda: True)
-    return tmp_path / "trust" / "spec-builder-decisions.json", routes._decisions_path()
+    return tmp_path / _BUILT_IN_LEDGER, routes._decisions_path()
 
 
-def test_a_level_seven_host_keeps_the_ledger_in_the_declared_directory(tmp_path, monkeypatch):
-    _legacy, path = _level_seven_home(monkeypatch, tmp_path)
+def test_the_ledger_is_kept_in_the_declared_directory(tmp_path, monkeypatch):
+    from backend import decisions
+
+    legacy, path = _default_home(monkeypatch, tmp_path)
     data = tmp_path / "apps" / "spec-builder" / "data"
     assert path == data / "trust" / "spec-builder-decisions.json"
+    assert decisions._legacy_decisions_path() == legacy
 
 
-def test_an_older_host_keeps_the_ledger_where_it_gates_it(tmp_path, monkeypatch):
-    """A host below level 7 ignores the declaration, so the record stays on its keystone."""
-    from backend import decisions
+@pytest.mark.parametrize("level", [0, 6, 7])
+def test_no_reported_level_moves_the_ledger(tmp_path, monkeypatch, level):
+    """There is one location, the declared directory, on every host this app runs on.
 
-    monkeypatch.setattr(routes, "_DECISIONS_PATH", None)
-    monkeypatch.setattr(decisions, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(decisions, "sdk_level", lambda _ctx: decisions.READONLY_DIRS_SDK_LEVEL - 1)
-    assert routes._decisions_path() == tmp_path / "trust" / "spec-builder-decisions.json"
-
-
-def test_a_level_seven_host_without_the_seam_keeps_the_ledger_on_its_keystone(
-    tmp_path, monkeypatch
-):
-    """Level 7 is shared by seams that merge separately, so the level alone proves nothing.
-
-    A nightly can report 7 before ``agentReadOnlyDirs`` is in it; moving the record into
-    the declared directory there would leave it writable by any agent.
+    The fence probe is gone: the level a gateway reports (below 7, the SDK's issue-list
+    level 6, or a level-7 nightly that predates ``agentReadOnlyDirs``) no longer picks
+    the location. A host below the App Kit level this app requires is refused per route
+    instead, so the record never falls back to the data home's ``trust/``, which the
+    one-time move still reads from.
     """
-    from backend import decisions
+    from backend import _host, decisions
 
     monkeypatch.setattr(routes, "_DECISIONS_PATH", None)
-    monkeypatch.setattr(decisions, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(decisions, "sdk_level", lambda _ctx: decisions.READONLY_DIRS_SDK_LEVEL)
-    monkeypatch.setattr(decisions, "readonly_dirs_seam", lambda: False)
-    assert routes._decisions_path() == tmp_path / "trust" / "spec-builder-decisions.json"
-    assert decisions._legacy_decisions_path() is None
+    monkeypatch.setattr(
+        _host,
+        "_ctx",
+        types.SimpleNamespace(
+            data_dir=str(tmp_path / "apps" / "spec-builder" / "data"), sdk_level=level
+        ),
+    )
+
+    assert routes._decisions_path() == tmp_path / _DECLARED_LEDGER
+    assert decisions._legacy_decisions_path() == tmp_path / _BUILT_IN_LEDGER
 
 
-def test_the_seam_probe_reads_the_seam_module(monkeypatch):
-    """Present only when the gateway's ``agent_readonly_dirs`` module names the key."""
-    from backend import _host
+def test_the_ledger_location_has_no_host_probe():
+    """Nothing in the backend probes the gateway for the fence any more, so whether a
+    gateway's ``agent_readonly_dirs`` module exists cannot move the record.
 
-    lookups = []
-
-    def host_attr(module, name, answer):
-        lookups.append((module, name))
-        return answer
-
-    for answer, expected in (("agentReadOnlyDirs", True), (None, False), ("other", False)):
-        monkeypatch.setattr(_host, "_host_attr", lambda m, n, a=answer: host_attr(m, n, a))
-        assert _host.readonly_dirs_seam() is expected
-    assert set(lookups) == {("kiro_crew.apps.agent_readonly_dirs", "MANIFEST_KEY")}
-
-
-def test_a_level_six_host_does_not_fence_the_declared_directory(tmp_path, monkeypatch):
-    """Level 6 is the SDK's issue list, not ``agentReadOnlyDirs``, so the record stays put."""
-    from backend import decisions
-
-    monkeypatch.setattr(routes, "_DECISIONS_PATH", None)
-    monkeypatch.setattr(decisions, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(decisions, "sdk_level", lambda _ctx: 6)
-    assert routes._decisions_path() == tmp_path / "trust" / "spec-builder-decisions.json"
-    assert decisions._legacy_decisions_path() is None
+    The location is fixed, so a probe that came back could only reintroduce the
+    older-host branch that kept the record on the keystone.
+    """
+    source = routes_source()
+    for gone in (
+        "agent_readonly_dirs",
+        "readonly_dirs_seam",
+        "_host_fences_trust_dir",
+        "READONLY_DIRS_SDK_LEVEL",
+    ):
+        assert gone not in source, f"the backend probes the fence again: {gone}"
 
 
 def test_the_built_ins_record_is_moved_once_and_kept(tmp_path, monkeypatch):
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_text(json.dumps({"/specs/s": {"answers": {}}}), encoding="utf-8")
 
@@ -299,7 +296,7 @@ def test_the_built_ins_record_is_moved_once_and_kept(tmp_path, monkeypatch):
 
 
 def test_a_record_at_the_new_location_wins_over_the_old_one(tmp_path, monkeypatch):
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_text(json.dumps({"/old": {}}), encoding="utf-8")
     path.parent.mkdir(parents=True)
@@ -313,7 +310,7 @@ def test_a_record_at_the_new_location_wins_over_the_old_one(tmp_path, monkeypatc
 def test_a_move_that_cannot_write_keeps_the_old_record(tmp_path, monkeypatch):
     from backend import decisions
 
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_text(json.dumps({"/specs/s": {}}), encoding="utf-8")
 
@@ -327,7 +324,7 @@ def test_a_move_that_cannot_write_keeps_the_old_record(tmp_path, monkeypatch):
 
 
 def test_an_unreadable_old_record_is_an_unusable_store(tmp_path, monkeypatch):
-    legacy, _path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, _path = _default_home(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_bytes(b"\xff\xfe not utf-8")
 
@@ -340,7 +337,7 @@ def test_a_record_planted_at_the_old_location_later_is_never_imported(tmp_path, 
 
     Agents' shells can write the data home's ``trust/``, so a file that appears there
     after the first read must not land in the fenced record as forged answers."""
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
 
     with routes._DECISIONS_LOCK:
         assert routes._read_decisions() == ({}, True)
@@ -353,17 +350,18 @@ def test_a_record_planted_at_the_old_location_later_is_never_imported(tmp_path, 
     assert json.loads(path.read_text(encoding="utf-8")) == {}
 
 
-def test_an_older_host_settles_nothing_at_the_declared_directory(tmp_path, monkeypatch):
-    """Below the seam the record stays at the keystone, so no empty record is written."""
-    from backend import decisions
+def test_a_first_read_settles_only_the_declared_directory(tmp_path, monkeypatch):
+    """With no record anywhere, the first read settles an empty one where the record lives.
 
-    monkeypatch.setattr(routes, "_DECISIONS_PATH", None)
-    monkeypatch.setattr(decisions, "config_dir", lambda: tmp_path)
-    monkeypatch.setattr(decisions, "sdk_level", lambda _ctx: decisions.READONLY_DIRS_SDK_LEVEL - 1)
+    There is no older-host branch that leaves the record on the keystone any more, so the
+    empty record is written in the declared directory, and the data home's ``trust/`` is
+    only ever read, never created.
+    """
+    _legacy, path = _default_home(monkeypatch, tmp_path)
 
     with routes._DECISIONS_LOCK:
         assert routes._read_decisions() == ({}, True)
-    assert not (tmp_path / "apps").exists()
+    assert json.loads(path.read_text(encoding="utf-8")) == {}
     assert not (tmp_path / "trust").exists()
 
 
@@ -377,7 +375,7 @@ def test_a_link_planted_at_the_old_location_never_copies_its_target(tmp_path, mo
     plant there, refused by the same no-reparse open."""
     from kiro_crew.testing.links import make_dir_link
 
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
     hidden = tmp_path / "hidden.env"
     hidden.write_text("TOKEN=not-for-agents\n", encoding="utf-8")
     legacy.parent.mkdir(parents=True)
@@ -396,7 +394,7 @@ def test_a_directory_planted_at_the_old_location_leaves_no_descriptor_open(tmp_p
     refusal must close what it opened or each read leaks one descriptor."""
     from backend import decisions
 
-    legacy, _path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, _path = _default_home(monkeypatch, tmp_path)
     legacy.mkdir(parents=True)
     opened: list[int] = []
     real_open = decisions.open_file_no_reparse
@@ -422,7 +420,7 @@ def test_a_gateway_without_the_no_reparse_open_refuses_the_old_record(tmp_path, 
     is unusable rather than reading a file that may be a planted link."""
     from backend import _host, decisions
 
-    legacy, path = _level_seven_home(monkeypatch, tmp_path)
+    legacy, path = _default_home(monkeypatch, tmp_path)
     legacy.parent.mkdir(parents=True)
     legacy.write_text(json.dumps({"/specs/s": {}}), encoding="utf-8")
     monkeypatch.setattr(decisions, "open_file_no_reparse", _host._no_open_no_reparse)

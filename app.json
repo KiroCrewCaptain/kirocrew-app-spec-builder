@@ -1,11 +1,11 @@
 {
   "name": "spec-builder",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "Spec Builder",
   "description": "Spec-driven development inside Kiro Crew: turn a feature idea into Requirements → Design → Tasks with an embedded agent, review the markdown in-app, then hand the approved plan off to an autonomous execution session.",
   "author": "kirocrew",
   "license": "Apache-2.0",
-  "minKiroCrewVersion": "0.13.0",
+  "minKiroCrewVersion": "0.16.0",
   "tags": [
     "specs",
     "kiro",
@@ -26,7 +26,9 @@
       "/api/apps/spec-builder",
       "/api/apps/spec-builder/*",
       "/api/chat",
-      "/api/chat/*"
+      "/api/chat/*",
+      "=/api/models",
+      "=/api/recent-projects"
     ],
     "storage": true,
     "chatSlots": true

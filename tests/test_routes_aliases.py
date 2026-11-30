@@ -97,6 +97,17 @@ def _add_case_alias(spec_dir: str, alias_slot_key: str) -> str:
     return alias_dir
 
 
+def _alias_worker(alias_key: str, *, running: bool) -> types.SimpleNamespace:
+    """The alias spec's worker slot: this app's, under the alias's own key.
+
+    The alias scans read slots through the chat slot seam, which answers only a slot
+    stamped with this app's name, as every worker ``_ensure_worker_slot`` opens is.
+    """
+    return types.SimpleNamespace(
+        key=alias_key, _app=routes.APP_NAME, running=running, task=None, messages=[]
+    )
+
+
 @pytest.mark.asyncio
 async def test_macos_case_alias_cannot_mint_a_second_decision_ledger(tmp_path, monkeypatch):
     """Upgrade-state aliases with distinct lexical keys fail closed on claim."""
@@ -476,7 +487,7 @@ async def test_an_alias_mid_turn_blocks_the_answer(tmp_path, monkeypatch):
 
     # The ALIAS is mid-turn; the name being answered is idle.
     state, _slot = _slot_stub()
-    busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+    busy = _alias_worker(alias_key, running=True)
     real_get_slot = state.get_slot
 
     def _get_slot(key):
@@ -531,6 +542,7 @@ async def test_an_alias_turn_that_starts_and_finishes_during_claim_defers_the_an
     from kiro_crew.dashboard.state import _ChatSlot
 
     alias_slot = _ChatSlot(alias_key)
+    alias_slot._app = routes.APP_NAME  # the alias's worker, as _ensure_worker_slot opens it
     real_get_slot = state.get_slot
 
     def _get_slot(key):
@@ -638,7 +650,7 @@ async def test_an_alias_added_while_message_waits_for_the_turn_lock_is_seen(tmp_
         await held_lock.entered.wait()
 
         alias_key = _alias_of(await routes._aload_index(), "s", "s-alias")
-        busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+        busy = _alias_worker(alias_key, running=True)
         real_get_slot = state.get_slot
         state.get_slot = lambda key: busy if key == alias_key else real_get_slot(key)
         held_lock.release.set()
@@ -667,7 +679,7 @@ async def test_an_alias_added_while_handoff_waits_for_the_turn_lock_is_seen(tmp_
     state, _slot = _slot_stub()
     held_lock = _HeldTurnLock()
     monkeypatch.setattr(routes, "_turn_lock", lambda _key: held_lock)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: object())
 
     authorized: list = []
     dispatched: list = []
@@ -677,7 +689,8 @@ async def test_an_alias_added_while_handoff_waits_for_the_turn_lock_is_seen(tmp_
         authorized.append(True)
         return types.SimpleNamespace(id="loop-1"), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    # The chokepoint the seam's arm_nudge calls, at its own module.
+    monkeypatch.setattr("kiro_crew.autonudge_authz.authorize_and_add_nudge", _authorized)
 
     request_task = None
     client.app["state"] = state
@@ -689,7 +702,7 @@ async def test_an_alias_added_while_handoff_waits_for_the_turn_lock_is_seen(tmp_
         await held_lock.entered.wait()
 
         alias_key = _alias_of(await routes._aload_index(), "s", "s-alias")
-        busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+        busy = _alias_worker(alias_key, running=True)
         real_get_slot = state.get_slot
         state.get_slot = lambda key: busy if key == alias_key else real_get_slot(key)
         held_lock.release.set()
@@ -792,7 +805,7 @@ async def test_an_alias_mid_turn_blocks_an_ordinary_message(tmp_path, monkeypatc
     dispatched: list = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
     state, _slot = _slot_stub()
-    busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+    busy = _alias_worker(alias_key, running=True)
     real_get_slot = state.get_slot
     state.get_slot = lambda k: busy if k == alias_key else real_get_slot(k)
 
@@ -823,6 +836,7 @@ async def test_a_completed_alias_turn_during_repin_blocks_an_ordinary_message(
     from kiro_crew.dashboard.state import _ChatSlot
 
     alias_slot = _ChatSlot(alias_key)
+    alias_slot._app = routes.APP_NAME  # the alias's worker, as _ensure_worker_slot opens it
     state, _slot = _slot_stub()
     real_get_slot = state.get_slot
     state.get_slot = lambda key: alias_slot if key == alias_key else real_get_slot(key)
@@ -882,7 +896,7 @@ async def test_an_alias_missing_its_persisted_slot_key_refuses_a_message(tmp_pat
     dispatched: list = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
     state, _slot = _slot_stub()
-    busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+    busy = _alias_worker(alias_key, running=True)
     real_get_slot = state.get_slot
     state.get_slot = lambda key: busy if key == alias_key else real_get_slot(key)
 
@@ -918,13 +932,13 @@ async def test_an_alias_mid_turn_blocks_a_handoff(tmp_path, monkeypatch):
     alias_key = _alias_of(await routes._aload_index(), "s", "s-alias")
 
     state, _slot = _slot_stub()
-    busy = types.SimpleNamespace(key=alias_key, running=True, messages=[])
+    busy = _alias_worker(alias_key, running=True)
     real_get_slot = state.get_slot
     state.get_slot = lambda k: busy if k == alias_key else real_get_slot(k)
 
     armed: list = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: armed.append(a[2]))
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: object())
 
     authorized: list = []
 
@@ -933,7 +947,8 @@ async def test_an_alias_mid_turn_blocks_a_handoff(tmp_path, monkeypatch):
         authorized.append(True)
         return types.SimpleNamespace(id="loop-1"), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    # The chokepoint the seam's arm_nudge calls, at its own module.
+    monkeypatch.setattr("kiro_crew.autonudge_authz.authorize_and_add_nudge", _authorized)
 
     released: list = []
 
@@ -970,10 +985,11 @@ async def test_a_completed_alias_turn_during_authorization_blocks_a_handoff(tmp_
     from kiro_crew.dashboard.state import _ChatSlot
 
     alias_slot = _ChatSlot(alias_key)
+    alias_slot._app = routes.APP_NAME  # the alias's worker, as _ensure_worker_slot opens it
     state, _slot = _slot_stub()
     real_get_slot = state.get_slot
     state.get_slot = lambda key: alias_slot if key == alias_key else real_get_slot(key)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: object())
 
     async def _authorized(**_kw):
         alias_slot.task = asyncio.create_task(asyncio.sleep(0))
@@ -982,7 +998,8 @@ async def test_a_completed_alias_turn_during_authorization_blocks_a_handoff(tmp_
         alias_slot.task = None
         return types.SimpleNamespace(id="loop-alias-raced"), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    # The chokepoint the seam's arm_nudge calls, at its own module.
+    monkeypatch.setattr("kiro_crew.autonudge_authz.authorize_and_add_nudge", _authorized)
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
     released: list[str] = []
@@ -1044,15 +1061,18 @@ async def test_an_alias_with_an_armed_build_blocks_the_answer(tmp_path, monkeypa
 
     # The alias's slot is IDLE -- only its loop is armed, which is the whole point.
     state, _slot = _slot_stub()
-    idle = types.SimpleNamespace(key=alias_key, running=False, messages=[])
+    idle = _alias_worker(alias_key, running=False)
     real_get_slot = state.get_slot
     state.get_slot = lambda k: idle if k == alias_key else real_get_slot(k)
 
     class _Svc:
+        # The seam's view lists a loop only under the key it names, on this app's slot.
         def get_by_slot(self, key):
-            return types.SimpleNamespace(active=True) if key == alias_key else None
+            if key != alias_key:
+                return None
+            return types.SimpleNamespace(slot_key=key, active=True)
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: _Svc())
 
     client.app["state"] = state
     await client.start_server()
@@ -1094,15 +1114,16 @@ async def test_a_finished_alias_loop_does_not_block(tmp_path, monkeypatch):
     dispatched: list = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
     state, _slot = _slot_stub()
-    idle = types.SimpleNamespace(key=alias_key, running=False, messages=[])
+    idle = _alias_worker(alias_key, running=False)
     real_get_slot = state.get_slot
     state.get_slot = lambda k: idle if k == alias_key else real_get_slot(k)
 
     class _Svc:
+        # A loop on every key, visible to the seam's view, that the service retired.
         def get_by_slot(self, key):
-            return types.SimpleNamespace(active=False)
+            return types.SimpleNamespace(slot_key=key, active=False)
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: _Svc())
 
     client.app["state"] = state
     await client.start_server()
@@ -1116,6 +1137,32 @@ async def test_a_finished_alias_loop_does_not_block(tmp_path, monkeypatch):
 
     assert resp.status == 200, await resp.text()
     assert dispatched == ["just a note"]
+
+
+@pytest.mark.parametrize("owner", ["", "another-app"], ids=["unscoped", "another-app"])
+def test_the_alias_scans_read_only_this_apps_own_slots(owner, monkeypatch):
+    """A chat under an alias key that is not this app's is not that alias's worker.
+
+    The scans read slots through the chat slot seam, which answers only a slot
+    stamped with this app's name: an unscoped chat or another app's slot that merely
+    holds the key is neither busy nor a started turn. The same slot stamped as this
+    app's is both.
+    """
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
+    alias_key = "spec-builder-s-alias-bbbbbbbb"
+    held = types.SimpleNamespace(
+        key=alias_key, _app=owner, running=True, task=None, _turn_generation=1, messages=[]
+    )
+    state = types.SimpleNamespace(get_slot=lambda key: held if key == alias_key else None)
+    aliases = {alias_key: "s-alias"}
+
+    assert routes._busy_alias(state, aliases) == ""
+    assert routes._alias_turn_snapshot(state, aliases) == {alias_key: (None, None, 0)}
+    assert routes._alias_turn_started_since(state, aliases, {}) is False
+
+    held._app = routes.APP_NAME
+    assert routes._busy_alias(state, aliases) == "s-alias"
+    assert routes._alias_turn_started_since(state, aliases, {}) is True
 
 
 def test_the_busy_check_reads_no_filesystem():

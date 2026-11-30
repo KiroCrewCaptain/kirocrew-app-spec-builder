@@ -10,12 +10,15 @@ behaviour. Those cases belong to the app, so they live here:
 * ``test/test_chat_runner_mcp_sign_in_ask.py``: the typed-text forwarding of the
   dispatch and the decision answer dispatched as composed text;
 * ``test/test_pinned_staging_helper_contract.py``: the backend binds the host's
-  own ``fd_real_path``;
+  own ``fd_real_path`` (through the backend SDK, by reference);
 * ``test/test_windows_extended_prefix_containment.py``:
   ``test_spec_builder_contained``.
 
-The ones that drove a real chat-runner turn through Kiro Crew's runner fixtures
-check the same contract here at the seam the app owns: the keyword arguments its
+Pause and the dispatch now run through the app's chat slot seam
+(``ctx.chat_slots``, the real ``ChatSlotSDK``), so these cases drive the seam's
+``stop_turn`` and ``send`` with the app's own slot. The ones that drove a real
+chat-runner turn through Kiro Crew's runner fixtures check the same contract at
+the point the app and the seam reach the host: the keyword arguments the
 dispatch hands the host's ``_run_chat``.
 """
 
@@ -101,6 +104,7 @@ async def test_spec_builder_pause_that_goes_through_still_discards_and_cancels()
 
 class _IdleSlot:
     key = "spec-builder-demo-0123abcd"
+    _app = "spec-builder"
     running = False
 
     def __init__(self) -> None:
@@ -112,8 +116,11 @@ class _IdleSlot:
         self.rows.append((role, content, meta))
 
 
-def _idle_state():
+def _idle_state(slot):
     state = MagicMock()
+    state.get_slot = lambda key: slot if key == slot.key else None
+    # No unattended-turn cap on this state: the turn starts at once.
+    state.run_background_turn = None
     state._background_tasks = set()
     state.push_slots_update = MagicMock()
     return state
@@ -128,7 +135,8 @@ async def _dispatch_capturing(monkeypatch, **dispatch_kwargs) -> dict:
         captured.append(kwargs)
 
     monkeypatch.setattr(chat_runner, "_run_chat", _fake_run_chat)
-    task = runtime._dispatch_turn(_idle_state(), _IdleSlot(), "seed the spec", **dispatch_kwargs)
+    slot = _IdleSlot()
+    task = runtime._dispatch_turn(_idle_state(slot), slot, "seed the spec", **dispatch_kwargs)
     assert task is not None
     await asyncio.wait_for(task, timeout=10)
     (kwargs,) = captured
@@ -137,12 +145,14 @@ async def _dispatch_capturing(monkeypatch, **dispatch_kwargs) -> dict:
 
 @pytest.mark.asyncio
 async def test_spec_builder_dispatch_sets_no_positive_producer_mark(monkeypatch):
-    """The app relays app-composed seed, task and handoff turns with no actor tag.
-    That must grant nothing: the dispatch passes no human origin and no wake."""
+    """The app relays app-composed seed, task and handoff turns. That must grant
+    nothing: the dispatch passes no human origin and no wake, and the one actor the
+    seam stamps is ``app``, the actor an app's own ``/api/chat`` send carries, which
+    charges the automation budget and records the app, never a person."""
     kwargs = await _dispatch_capturing(monkeypatch)
     assert kwargs.get("_directive_user_origin") is False
     assert not kwargs.get("_directive_self_wake")
-    assert not kwargs.get("_turn_actor")
+    assert kwargs.get("_turn_actor") == "app"
 
 
 @pytest.mark.asyncio
@@ -174,11 +184,15 @@ def test_a_spec_decision_answer_is_dispatched_as_composed_text():
 # ── the host's descriptor and path primitives ───────────────────────────────
 
 
-def test_the_backend_binds_the_hosts_own_fd_real_path():
-    # The descriptor-pinned reads use the host primitive, never a fork of it.
+def test_the_backend_binds_the_hosts_own_fd_real_path(monkeypatch):
+    # The descriptor-pinned reads use the host primitive, never a fork of it: the
+    # backend SDK's name, which calls the gateway's own at call time.
     from kiro_crew import pinned_fs
+    from kiro_crew.apps import backend_sdk
 
-    assert repository.fd_real_path is pinned_fs.fd_real_path
+    assert repository.fd_real_path is backend_sdk.fd_real_path
+    monkeypatch.setattr(pinned_fs, "fd_real_path", lambda fd: f"/proc/self/fd/{fd}")
+    assert repository.fd_real_path(7) == "/proc/self/fd/7"
 
 
 _PREFIX = "\\\\?\\"

@@ -2,8 +2,7 @@
 
 The request plumbing first (the auth gate, the JSON-object body reader, the
 enabled-app gate and the client-claim reader); then the repo-info and browse
-handlers, the recent projects, settings, the spec list, and spec creation with and
-without a worktree.
+handlers, settings, the spec list, and spec creation with and without a worktree.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ import os
 import time
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlencode
 
 import pytest
 from tests import spec_builder_routes_coverage_helpers
@@ -37,6 +37,19 @@ _no_autonudge = spec_builder_routes_coverage_helpers._no_autonudge
 _no_dispatch = spec_builder_routes_coverage_helpers._no_dispatch
 _pin_state_dir = spec_builder_routes_coverage_helpers._pin_state_dir
 _quiet_sel = spec_builder_routes_coverage_helpers._quiet_sel
+
+
+def _project(tmp_path: Path) -> Path:
+    """A project directory for a spec whose worker slot is opened anew.
+
+    The chat slot seam judges a new slot's project with the new-chat route's own
+    check, which on macOS refuses a directory overlapping the data home, and the
+    data home lives beside ``tmp_path``; a subdirectory is the project, never
+    ``tmp_path`` itself.
+    """
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    return project
 
 
 # -- HTTP: request plumbing ---------------------------------------------------
@@ -182,7 +195,9 @@ class TestHandleRepoInfo:
     async def test_a_path_that_fails_the_chokepoint_answers_not_a_repo(self, tmp_path):
         # The hand-rolled is_absolute()/is_dir() pair skipped the sensitive-path
         # denial _safe_dir applies, and statted on the event loop.
-        out = await r._handle_repo_info(_mk("GET", "repo-info", query=f"path={tmp_path}/missing"))
+        out = await r._handle_repo_info(
+            _mk("GET", "repo-info", query=urlencode({"path": f"{tmp_path}/missing"}))
+        )
         assert _body(out) == {"is_git": False}
 
     @pytest.mark.asyncio
@@ -190,7 +205,9 @@ class TestHandleRepoInfo:
         with mock.patch.object(
             r, "_repo_info", mock.AsyncMock(return_value={"is_git": True, "root": str(tmp_path)})
         ):
-            out = await r._handle_repo_info(_mk("GET", "repo-info", query=f"path={tmp_path}"))
+            out = await r._handle_repo_info(
+                _mk("GET", "repo-info", query=urlencode({"path": str(tmp_path)}))
+            )
         assert _body(out)["is_git"] is True
 
 
@@ -202,7 +219,9 @@ class TestHandleBrowse:
 
     @pytest.mark.asyncio
     async def test_a_denied_path_is_403_and_audited(self, tmp_path, _quiet_sel):
-        out = await r._handle_browse(_mk("GET", "browse", query=f"path={tmp_path}/gone"))
+        out = await r._handle_browse(
+            _mk("GET", "browse", query=urlencode({"path": f"{tmp_path}/gone"}))
+        )
         assert out.status == 403 and _body(out)["code"] == "access_denied"
         ops = [
             c.kwargs["operation"].removeprefix("spec-builder.")
@@ -214,50 +233,29 @@ class TestHandleBrowse:
     async def test_a_named_path_lists_its_subdirectories_and_its_parent(self, tmp_path):
         (tmp_path / "src").mkdir()
         with mock.patch.object(r, "_repo_info", mock.AsyncMock(return_value={"is_git": True})):
-            out = await r._handle_browse(_mk("GET", "browse", query=f"path={tmp_path}"))
+            out = await r._handle_browse(
+                _mk("GET", "browse", query=urlencode({"path": str(tmp_path)}))
+            )
         payload = _body(out)
         assert payload["path"] == str(Path(os.path.realpath(tmp_path)))
         assert payload["parent"] == os.path.dirname(os.path.realpath(tmp_path))
         assert [d["name"] for d in payload["dirs"]] == ["src"]
         assert payload["is_git"] is True
-        # recents are only attached to the INITIAL empty-path call.
+        # The page reads the recent projects itself (GET /api/recent-projects).
         assert "recents" not in payload
 
     @pytest.mark.asyncio
-    async def test_the_initial_call_defaults_to_home_and_attaches_recents(self, tmp_path):
+    async def test_the_initial_call_defaults_to_home_and_carries_no_recents(self, tmp_path):
         with (
             mock.patch.object(Path, "home", return_value=tmp_path),
             mock.patch.object(r, "_repo_info", mock.AsyncMock(return_value={})),
-            mock.patch.object(r, "_read_recent_projects", return_value=["/p1"]),
         ):
             out = await r._handle_browse(_mk("GET", "browse"))
         payload = _body(out)
-        assert payload["recents"] == ["/p1"]
+        assert payload["path"] == str(Path(os.path.realpath(tmp_path)))
+        # The page reads the recent projects itself (GET /api/recent-projects).
+        assert "recents" not in payload
         assert payload["is_git"] is False
-
-
-class TestReadRecentProjects:
-    def test_a_missing_file_is_an_empty_list(self):
-        assert r._read_recent_projects() == []
-
-    def test_only_existing_directories_survive_and_the_list_is_bounded(self, tmp_path):
-        from kiro_crew.config.paths import config_dir
-
-        real = [str(tmp_path / f"p{i}") for i in range(12)]
-        for path in real:
-            Path(path).mkdir()
-        config_dir().mkdir(parents=True, exist_ok=True)
-        (config_dir() / "recent_projects.json").write_text(
-            json.dumps([*real, str(tmp_path / "gone"), 7, None])
-        )
-        assert r._read_recent_projects() == real[:10]
-
-    def test_a_malformed_or_wrongly_shaped_file_is_an_empty_list(self):
-        from kiro_crew.config.paths import config_dir
-
-        config_dir().mkdir(parents=True, exist_ok=True)
-        (config_dir() / "recent_projects.json").write_text('{"not": "a list"}')
-        assert r._read_recent_projects() == []
 
 
 class TestHandleSettings:
@@ -496,7 +494,7 @@ class TestHandleCreate:
                     state=state,
                     body={
                         "name": "demo",
-                        "working_dir": str(tmp_path),
+                        "working_dir": str(_project(tmp_path)),
                         "spec_type": "quick",
                         "description": "add a picker",
                     },
@@ -525,7 +523,8 @@ class TestHandleCreate:
     async def test_creating_clears_an_earlier_tombstone_for_the_same_directory(
         self, tmp_path, _no_dispatch
     ):
-        spec_dir = (tmp_path / ".kiro" / "specs" / "demo").resolve()
+        project = _project(tmp_path)
+        spec_dir = (project / ".kiro" / "specs" / "demo").resolve()
         r._remember_deleted(str(spec_dir))
         with _no_rehydrate():
             out = await r._handle_create(
@@ -533,7 +532,7 @@ class TestHandleCreate:
                     "POST",
                     "specs",
                     state=_State(),
-                    body={"name": "demo", "working_dir": str(tmp_path)},
+                    body={"name": "demo", "working_dir": str(project)},
                 )
             )
         assert out.status == 201
@@ -675,12 +674,14 @@ class TestHandleCreate:
 
         slot = _NoTitle("spec-builder-demo")
         slot._ready = True
+        # Live in the state, so the seam's set_title reaches the title write.
+        state = _State(**{slot.key: slot})
         with mock.patch.object(r, "_ensure_worker_slot", mock.AsyncMock(return_value=slot)):
             out = await r._handle_create(
                 _mk(
                     "POST",
                     "specs",
-                    state=_State(),
+                    state=state,
                     body={"name": "demo", "working_dir": str(tmp_path)},
                 )
             )

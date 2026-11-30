@@ -37,7 +37,9 @@ from kiro_crew.testing.wait import until_parked
 _SERIALIZED_EFFECTS = (
     "_mutate_index(",  # registers or removes an index entry
     "_save_index(",  # ditto, unlocked writer
-    "authorize_and_add_nudge(",  # arms an autonomous timer that will dispatch later
+    # Arms an autonomous timer that will dispatch later: the handoff arms through
+    # the chat slot seam's ``arm_nudge``, the shared authorization chokepoint.
+    "arm_nudge(",
     "_dispatch_turn(",  # starts a turn now
 )
 
@@ -160,7 +162,8 @@ async def test_task_final_snapshot_serializes_the_whole_plan_claim(tmp_path, mon
     monkeypatch.setattr(routes, "_turn_lock", _watched_lock)
     monkeypatch.setattr(routes, "_claim_execution", _watched_claim)
     monkeypatch.setattr(routes, "_dispatch_turn", _mark_running)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    # A running AutoNudge service, so Execute reaches its claim instead of a 503.
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: object())
 
     client.app["state"] = state
     await client.start_server()
@@ -720,7 +723,7 @@ def _effect_calls_outside_turn_lock(fn) -> list[str]:
         if fname not in {
             "_mutate_index",
             "_save_index",
-            "authorize_and_add_nudge",
+            "arm_nudge",
             "_dispatch_turn",
         }:
             continue
@@ -756,7 +759,7 @@ def test_every_serialized_effect_is_inside_the_lock_not_merely_near_it():
             for e in (
                 "_mutate_index(",
                 "_save_index(",
-                "authorize_and_add_nudge(",
+                "arm_nudge(",
                 "_dispatch_turn(",
             )
         ):

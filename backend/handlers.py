@@ -17,7 +17,6 @@ from typing import Any
 
 from aiohttp import web
 
-from . import _host
 from .decisions import (
     _DECISIONS_LOCK,
     _aload_index_with_decision_alias_status,
@@ -65,7 +64,6 @@ from .repository import (
     _aload_index,
     _audit,
     _load_settings,
-    _read_recent_projects,
     _read_spec_text,
     _safe_dir,
     _safe_dir_optional,
@@ -83,7 +81,14 @@ from .repository_discovery import (
     _stale_reasons,
 )
 from .repository_git import _repo_info
-from .runtime import _dispatch_turn, _ensure_worker_slot, _serialize_messages
+from .runtime import (
+    _dispatch_turn,
+    _ensure_worker_slot,
+    _live_slot,
+    _serialize_messages,
+    _title_slot,
+    _transcript_rows,
+)
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 
@@ -155,16 +160,15 @@ async def _handle_repo_info(request: web.Request) -> web.Response:
 async def _handle_browse(request: web.Request) -> web.Response:
     """GET /browse?path= — unified folder picker feed for the UI.
 
-    Returns ``{path, parent, dirs, is_git, recents}``: subdirectories of
-    ``path`` (default: $HOME), whether ``path`` is a git repo, and — on the
-    initial empty-path call — the dashboard's recent projects list. Mirrors
+    Returns ``{path, parent, dirs, is_git}``: subdirectories of ``path``
+    (default: $HOME) and whether ``path`` is a git repo. The dashboard's recent
+    projects list is the page's own read of ``GET /api/recent-projects``. Mirrors
     the host ``api_browse_dirs`` security model: realpath + sensitive-path
     denial (including symlink targets), hidden/build dirs skipped, SEL audit.
     """
     if denied := _require_auth(request):
         return denied
     raw = (request.query.get("path") or "").strip()
-    initial = not raw
     # Same chokepoint as create/settings — one implementation, one guarantee.
     # Off-loop: _safe_dir expands, realpaths and stats a CALLER-SUPPLIED path
     # (plus the nearest existing ancestor), so an unresponsive mount would freeze
@@ -186,11 +190,6 @@ async def _handle_browse(request: web.Request) -> web.Response:
         "dirs": dirs,
         "is_git": (await _repo_info(base)).get("is_git", False),
     }
-    if initial:
-        # Off-loop: a file read, a JSON parse and an is_dir() per candidate — on
-        # stalled home storage that froze the gateway inside the picker's very
-        # first request.
-        out["recents"] = await asyncio.to_thread(_read_recent_projects)
     _audit("spec_browse", base)
     return web.json_response(out)
 
@@ -306,7 +305,7 @@ async def _handle_list(request: web.Request) -> web.Response:
         if isinstance(meta, dict) and (meta.get(_DELETING) or meta.get(_DUPLICATING)):
             continue
         spec_dir = Path(meta.get("spec_dir", ""))
-        slot = state.get_slot(_slot_key(name)) if (state := request.app.get("state")) else None
+        slot = _live_slot(request.app.get("state"), _slot_key(name))
         specs.append(
             {
                 "name": name,
@@ -432,15 +431,17 @@ async def _handle_get(request: web.Request) -> web.Response:
     # this app owns, letting the SPA show the real reason and offer Delete.
     worktree_missing = stale == STALE_WORKTREE_MISSING
     slot = await _ensure_worker_slot(state, name, meta, scope=not worktree_missing)
-    if (
-        slot is None
-        and state is not None
-        and (not worktree_missing or state.get_slot(_slot_key(name)) is not None)
-    ):
-        # A foreign or unscoped slot holds this key (see _ensure_worker_slot).
-        # Returning 200 anyway meant ChatEmbed mounted against that unrelated
-        # session -- the user could read it, message into it and approve its tool
-        # calls from this app. Refuse the whole detail read instead.
+    if slot is None and state is not None and not worktree_missing:
+        # A foreign or unscoped slot holds this key, or the working dir does not
+        # validate (see _ensure_worker_slot). Returning 200 anyway meant ChatEmbed
+        # mounted against that unrelated session -- the user could read it,
+        # message into it and approve its tool calls from this app. Refuse the
+        # whole detail read instead. With the worktree gone no slot is opened, and
+        # the chat slot seam answers only this app's own, so a foreign slot under
+        # the key reads exactly as no slot: the detail is still served (Delete
+        # needs its identity), but ``chat_slot_owned`` is false and the page
+        # mounts no chat on the key, so nothing of a slot this app cannot prove
+        # it owns reaches the page.
         return web.json_response(
             {
                 "code": "slot_owned_by_another_app",
@@ -448,8 +449,8 @@ async def _handle_get(request: web.Request) -> web.Response:
             },
             status=409,
         )
-    if slot is not None and getattr(slot, "messages", None):
-        for m in slot.messages:
+    if slot is not None:
+        for m in await _transcript_rows(state, slot.key):
             role = m.get("role", "") if isinstance(m, dict) else getattr(m, "role", "")
             if role == "user":
                 turns += 1
@@ -469,6 +470,10 @@ async def _handle_get(request: web.Request) -> web.Response:
             # from the live slot when there is one, otherwise resolved from the
             # index, so the value always names the session the app itself scoped.
             "slot_key": getattr(slot, "key", None) or _slot_key(name),
+            # Whether that key names a slot this app owns. False only when no slot
+            # was opened (a missing worktree) and none of this app's is live or
+            # restorable under the key: the page then mounts no chat on it.
+            "chat_slot_owned": slot is not None,
             "status": await _effective_status(name, meta, slot),
             # The selected-spec indicator and fast poll consume the same live flag
             # as the list endpoint.
@@ -793,30 +798,7 @@ async def _duplicate_locked(request: web.Request) -> web.Response:
             },
             status=409,
         )
-    try:
-        slot.title = f"Spec: {new_name}"
-        slot._titled = True
-        if (state := request.app.get("state")) is not None and hasattr(state, "push_slot_title"):
-            state.push_slot_title(slot.key, slot.title)
-    except Exception:
-        logger.debug("title set failed", exc_info=True)
+    _title_slot(request.app.get("state"), slot, f"Spec: {new_name}")
     _dispatch_turn(request.app.get("state"), slot, _duplicate_prompt(new_name, name, target_dir))
     _audit("spec_duplicate", f"{name} -> {new_name}")
     return web.json_response({"name": new_name, "spec_dir": _redact(str(target_dir))}, status=201)
-
-
-async def _handle_models(request: web.Request) -> web.StreamResponse:
-    """GET /models -- the model list the dashboard's own pickers show.
-
-    The built-in settings dialog read ``GET /api/models`` through the dashboard's
-    shared hook; that path is outside this app's API grant (and adoption refuses
-    a widened grant), so the page asks here and this answers with the host's own
-    handler for the same request (same caller, same query). A gateway without it
-    gets ``auto`` alone, which the picker shows as "Default (inherit)".
-    """
-    if denied := _require_auth(request):
-        return denied
-    host_handler = _host._host_attr("kiro_crew.dashboard.handlers", "api_models")
-    if not callable(host_handler):
-        return web.json_response([{"name": "auto", "description": ""}])
-    return await host_handler(request)

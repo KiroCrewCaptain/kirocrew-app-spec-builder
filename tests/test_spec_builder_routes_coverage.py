@@ -18,11 +18,11 @@ at three levels.
     ``_verified_spec_dir`` and the STOP-sentinel pair, which are what keep a
     symlink planted inside a spec directory from redirecting a read or a write.
 
-Nothing here spawns a process or touches a network: ``_git`` is exercised with
-``_prepare_git_spawn`` and ``create_subprocess_limited`` replaced, so neither the
-OS sandbox nor a real ``git`` binary is required (a GitHub runner has neither the
-sandbox backend nor this desk's paths). Every write lands under ``tmp_path`` or
-the per-test ``KIROCREW_HOME`` that ``conftest.py`` pins.
+Nothing here spawns a process or touches a network: ``_git`` is exercised with the
+backend SDK's ``run_sandboxed_async`` replaced, so neither the OS sandbox nor a
+real ``git`` binary is required (a GitHub runner has neither the sandbox backend
+nor this desk's paths). Every write lands under ``tmp_path`` or the per-test
+``KIROCREW_HOME`` that ``conftest.py`` pins.
 
 The layers above live in sibling modules under the same isolation:
 ``test_spec_builder_routes_coverage_workers`` (``_git`` and the worktrees, worker slots,
@@ -35,19 +35,30 @@ shared state pins, fakes and request builders are in
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
+import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
 from tests import spec_builder_routes_coverage_helpers
-from tests.spec_builder_routes_coverage_helpers import CRED_NAME, _entry, _write_index
+from tests.spec_builder_routes_coverage_helpers import (
+    CRED_NAME,
+    _closed_by_gateway,
+    _entry,
+    _Slot,
+    _State,
+    _write_index,
+)
 
+from harness import use_dashboard_state
 from tests.conftest import requires_symlinks
-from backend import parsers as parser_module
+from backend import _host
 from tests.routes_facade import routes as r
 
 # pytest resolves a fixture in the requesting test's module, so each shared
@@ -56,6 +67,32 @@ _no_autonudge = spec_builder_routes_coverage_helpers._no_autonudge
 _pin_state_dir = spec_builder_routes_coverage_helpers._pin_state_dir
 _quiet_sel = spec_builder_routes_coverage_helpers._quiet_sel
 _real_nudge = spec_builder_routes_coverage_helpers._real_nudge
+
+
+def _host_without(*names: str) -> ModuleType:
+    """``backend/_host.py`` imported afresh over a backend SDK that lacks *names*.
+
+    The shim binds each stand-in when it is imported, so importing it over an SDK
+    that does not provide a name is the only way the line binding that stand-in
+    runs. The SDK copy carries the real level and every other name the shim reads;
+    the suite's own ``backend._host`` is left as it is.
+    """
+    real = importlib.import_module(_host.BACKEND_SDK)
+    sdk = ModuleType(_host.BACKEND_SDK)
+    sdk.SDK_LEVEL = real.SDK_LEVEL  # type: ignore[attr-defined]
+    for name in _host.HOST_NAMES:
+        if name not in names:
+            setattr(sdk, name, getattr(real, name))
+    spec = importlib.util.spec_from_file_location("backend._sb_host_without", _host.__file__)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # One key at a time, put back on exit: a whole-dict patch of sys.modules
+    # restores by clearing it first, which another thread's import could land in.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(sys.modules, _host.BACKEND_SDK, sdk)
+        mp.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+    return module
 
 
 # -- pure predicates and coercions -------------------------------------------
@@ -231,6 +268,27 @@ class TestSettingsStore:
         r._settings_path().parent.mkdir(parents=True, exist_ok=True)
         r._settings_path().write_text("not json")
         assert r._load_settings() == {"base_path": "", "model": ""}
+
+    def test_a_utf8_byte_order_mark_is_dropped_before_the_parse(self, tmp_path):
+        # PowerShell 5.1's ``Set-Content -Encoding UTF8`` and Windows editors
+        # prepend U+FEFF; ``json.loads`` refuses it, so the settings read as
+        # "no settings" and a new spec landed in the default folder.
+        r._settings_path().parent.mkdir(parents=True, exist_ok=True)
+        body = json.dumps({"base_path": str(tmp_path), "model": "test-model-x"})
+        r._settings_path().write_text(body, encoding="utf-8-sig")
+        assert r._load_settings() == {"base_path": str(tmp_path), "model": "test-model-x"}
+
+    def test_a_utf16_file_reads_as_the_default_and_names_the_repair(self, caplog):
+        import logging
+
+        r._settings_path().parent.mkdir(parents=True, exist_ok=True)
+        r._settings_path().write_text(json.dumps({"base_path": "x"}), encoding="utf-16")
+        with caplog.at_level(logging.WARNING, logger=r.logger.name):
+            assert r._load_settings() == {"base_path": "", "model": ""}
+        logged = [x.getMessage() for x in caplog.records if x.name == r.logger.name]
+        assert len(logged) == 1
+        assert str(r._settings_path()) in logged[0]
+        assert "UTF-16" in logged[0] and "re-save it as UTF-8" in logged[0]
 
     def test_a_non_string_base_path_is_normalized_at_the_read_chokepoint(self):
         # {"base_path": []} is a dict, so an outer-shape-only guard passed it and
@@ -539,11 +597,14 @@ class TestReadSpecText:
 
     def test_it_fails_closed_when_the_safe_reader_is_unavailable(self, tmp_path):
         (tmp_path / "tasks.md").write_text("x")
-        with mock.patch.object(r, "safe_read_file_bytes_nolink", None):
+        # The stand-in a gateway without the backend SDK's no-follow reader binds.
+        shim = _host_without("read_bytes_nofollow")
+        assert f"{shim.BACKEND_SDK}.read_bytes_nofollow" in shim.HOST_GAPS
+        with mock.patch.object(r, "read_bytes_nofollow", shim.read_bytes_nofollow):
             assert r._read_spec_text(tmp_path, "tasks.md") is None
 
     def test_a_raising_reader_fails_closed(self, tmp_path):
-        with mock.patch.object(r, "safe_read_file_bytes_nolink", side_effect=RuntimeError("boom")):
+        with mock.patch.object(r, "read_bytes_nofollow", side_effect=RuntimeError("boom")):
             assert r._read_spec_text(tmp_path, "tasks.md") is None
 
     def test_undecodable_bytes_are_replaced_rather_than_raising(self, tmp_path):
@@ -557,7 +618,7 @@ class TestReadSpecText:
         (tmp_path / "tasks.md").write_bytes(b"x" * (r._MAX_SPEC_BYTES + 1))
         assert r._read_spec_text(tmp_path, "tasks.md") is None
         reader = mock.Mock(return_value=b"x")
-        with mock.patch.object(r, "safe_read_file_bytes_nolink", reader):
+        with mock.patch.object(r, "read_bytes_nofollow", reader):
             r._read_spec_text(tmp_path, "tasks.md")
         assert reader.call_args.kwargs["max_bytes"] == r._MAX_SPEC_BYTES
         assert reader.call_args.kwargs["within_root"] == str(tmp_path)
@@ -839,31 +900,38 @@ class TestExecPrompt:
 # -- misc small helpers -------------------------------------------------------
 
 
-class TestUnlinkQuietly:
-    def test_it_removes_a_file(self, tmp_path):
-        target = tmp_path / "env"
-        target.write_text("x")
-        r._unlink_quietly(str(target))
-        assert not target.exists()
+class TestTeardownDiscardsQueuedWork:
+    """Archiving a worker drops what would start a successor turn, and a slot that
+    cannot be cleared in full is still archived.
 
-    def test_a_missing_file_and_an_oserror_are_both_swallowed(self, tmp_path):
-        r._unlink_quietly(str(tmp_path / "gone"))
-        # A directory raises on unlink; the helper must not propagate it.
-        r._unlink_quietly(str(tmp_path))
-        assert tmp_path.is_dir()
+    The chat slot seam's ``archive`` runs its ``discard_queued`` before the close:
+    the chat runner's end-of-turn block would otherwise hand the agent its next
+    prompt. The gateway's close is stubbed (``_closed_by_gateway``).
+    """
 
+    @staticmethod
+    def _owned_slot(**attrs):
+        return SimpleNamespace(key=r._slot_key("demo"), _app=r.APP_NAME, task=None, **attrs)
 
-class TestDiscardQueuedWork:
-    def test_a_slot_missing_those_attributes_is_tolerated(self):
-        slot = SimpleNamespace()
-        r._discard_queued_work(slot)  # failing to discard must not break teardown
+    @pytest.mark.asyncio
+    async def test_a_slot_missing_those_attributes_is_tolerated(self):
+        slot = self._owned_slot()
+        state = _State(**{slot.key: slot})
+        with _closed_by_gateway(state) as close:
+            # failing to discard must not break teardown
+            assert await r._teardown_worker_slot(state, "demo") is True
         assert slot._pending_synthesis is False
+        close.assert_awaited_once()
+        assert state.get_slot(slot.key) is None
 
-    def test_a_sequence_that_refuses_to_clear_does_not_stop_the_rest(self):
+    @pytest.mark.asyncio
+    async def test_a_sequence_that_refuses_to_clear_does_not_stop_the_rest(self):
         angry = mock.Mock()
         angry.clear.side_effect = RuntimeError("nope")
-        slot = SimpleNamespace(_queue=angry, _pending_steers=["steer"])
-        r._discard_queued_work(slot)
+        slot = self._owned_slot(_queue=angry, _pending_steers=["steer"])
+        state = _State(**{slot.key: slot})
+        with _closed_by_gateway(state):
+            assert await r._teardown_worker_slot(state, "demo") is True
         assert slot._pending_steers == []
 
 
@@ -911,29 +979,49 @@ class TestAudit:
 
     def test_a_tool_audit_records_the_subcommand_and_redacts_the_cwd(self, _quiet_sel):
         assert r._audit_tool("invoked", "worktree", f"/repo/{CRED_NAME}", critical=True) is True
-        kwargs = _quiet_sel.log_tool_invocation.call_args.kwargs
-        assert kwargs["tool_name"] == "git"
-        assert kwargs["metadata"] == {"subcommand": "worktree"}
+        # One ``spec-builder.git`` api_access row through ``ctx.audit``'s fail-closed
+        # writer: the tool is named in the operation, the subcommand leads the
+        # resources.
+        kwargs = _quiet_sel.log_api_access.call_args.kwargs
+        assert (kwargs["caller"], kwargs["operation"]) == (
+            f"app:{r.APP_NAME}",
+            f"{r.APP_NAME}.git",
+        )
+        assert kwargs["outcome"] == "invoked"
+        assert kwargs["resources"].startswith("worktree in ")
         assert kwargs["critical"] is True
         assert CRED_NAME not in kwargs["resources"]
+        _quiet_sel.log_tool_invocation.assert_not_called()
 
     def test_a_tool_audit_carries_the_return_code_when_there_is_one(self, sel_private_root):
+        from kiro_crew.apps import audit_sdk
         from kiro_crew.sel import sel as real_sel
 
-        with mock.patch.object(r, "sel", real_sel):
+        with mock.patch.object(audit_sdk, "sel", real_sel):
             assert r._audit_tool("failure", "rev-parse", "/repo", rc=128) is True
         row = _sel_rows(sel_private_root)[-1]
-        assert (row["operation"], row["outcome"]) == ("git", "failure")
-        assert row["metadata"] == {"subcommand": "rev-parse", "rc": 128}
+        assert row["event_type"] == "api_access"
+        assert (row["operation"], row["outcome"]) == (f"{r.APP_NAME}.git", "failure")
+        assert row["resources"].startswith("rev-parse in ")
+        assert row["resources"].endswith(" (rc 128)")
 
     def test_a_tool_audit_that_could_not_be_recorded_reports_false(self, _quiet_sel):
         # The "invoked" event is a PRECONDITION for spawning git, not a
         # nice-to-have: False here is what makes _git refuse to run.
-        _quiet_sel.log_tool_invocation.side_effect = OSError("log unwritable")
+        _quiet_sel.log_api_access.side_effect = OSError("log unwritable")
         assert r._audit_tool("invoked", "worktree", "/repo", critical=True) is False
 
-    def test_no_sel_means_a_tool_audit_cannot_be_recorded(self):
-        with mock.patch.object(r, "sel", None):
+    @pytest.mark.parametrize(
+        "sink",
+        [None, SimpleNamespace(record=lambda *_a, **_kw: None)],
+        ids=["no-audit-seam", "no-fail-closed-writer"],
+    )
+    def test_no_fail_closed_audit_writer_means_a_tool_audit_cannot_be_recorded(
+        self, bound_ctx, sink
+    ):
+        # A context whose audit seam has no ``record_or_raise`` cannot land the
+        # "invoked" row synchronously, so git is refused rather than run unrecorded.
+        with mock.patch.object(bound_ctx, "audit", sink):
             assert r._audit_tool("invoked", "worktree", "/repo", critical=True) is False
 
 
@@ -963,27 +1051,15 @@ class TestModuleContracts:
 
 
 class TestSecurityModuleUnavailable:
-    """The module's import-time fallbacks, exercised by importing it for real on a
-    host with no sensitive-path predicate -- the only way those lines run -- and
-    with no outbound scrubber on the bound context."""
-
-    @staticmethod
-    def _load_without_security():
-        import importlib.util
-
-        from backend import _host
-
-        with mock.patch.object(_host, "host_is_sensitive_path", None):
-            spec = importlib.util.spec_from_file_location(
-                "backend._sb_nosec", parser_module.__file__
-            )
-            assert spec is not None and spec.loader is not None
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            return module
+    """The host shim's import-time stand-in for the sensitive-path predicate,
+    exercised by importing ``backend/_host.py`` for real over a backend SDK without
+    it -- the only way that line runs -- and the redaction fallback with no outbound
+    scrubber on the bound context."""
 
     def test_every_path_reads_as_sensitive_when_it_cannot_be_judged(self, tmp_path):
-        module = self._load_without_security()
+        module = _host_without("is_sensitive_path")
+        # The gap is recorded, so registration reports it and every route refuses.
+        assert f"{module.BACKEND_SDK}.is_sensitive_path" in module.HOST_GAPS
         # Fail CLOSED: with no way to make the judgement, treat every path as
         # sensitive rather than waving them all through.
         assert module.is_sensitive_path(str(tmp_path)) is True
@@ -991,10 +1067,11 @@ class TestSecurityModuleUnavailable:
             assert r._safe_dir(str(tmp_path)) is None
 
     def test_text_is_withheld_rather_than_served_unscrubbed(self, bound_ctx):
-        module = self._load_without_security()
+        # Redaction is the bound context's scrubber, read on every call, so no
+        # import-time state is involved: the module the suite imports is the one.
         with mock.patch.object(bound_ctx, "scrub", None):
-            assert module._redact("plain text") == module._UNSCRUBBABLE
-            assert module._redact_and_truncate("plain text", 4) == module._UNSCRUBBABLE
+            assert r._redact("plain text") == r._UNSCRUBBABLE
+            assert r._redact_and_truncate("plain text", 4) == r._UNSCRUBBABLE
 
     def test_a_scrubber_that_raises_withholds_the_text(self, bound_ctx):
         class _Raising:
@@ -1257,52 +1334,92 @@ class TestEffectiveStatus:
 
 
 def _autonudge(loop=None, *, svc_missing: bool = False):
-    """Patch the autonudge accessor to a stub service holding ``loop``."""
+    """Patch the live AutoNudge service to a stub holding ``loop``.
+
+    At its host module (``kiro_crew.autonudge.get_instance``), which the chat slot
+    seam's AutoNudge view reads when the backend asks for it.
+    """
     if svc_missing:
-        return mock.patch.object(r, "_autonudge_instance", lambda: None)
+        return mock.patch("kiro_crew.autonudge.get_instance", lambda: None)
     svc = mock.MagicMock()
     svc.get_by_slot.return_value = loop
+    # The view finds a loop by id before it removes it.
+    svc.get_by_id.return_value = loop
     svc.remove = mock.AsyncMock()
-    patcher = mock.patch.object(r, "_autonudge_instance", lambda: svc)
+    patcher = mock.patch("kiro_crew.autonudge.get_instance", lambda: svc)
     patcher.svc = svc  # type: ignore[attr-defined]
     return patcher
 
 
+def _demo_loop(**fields):
+    """A loop stub on the ``demo`` spec's slot key: the view lists a loop by its key."""
+    return SimpleNamespace(slot_key=r._slot_key("demo"), **fields)
+
+
+def _demo_worker_is_live(*, app: str | None = r.APP_NAME):
+    """Hold the ``demo`` spec's worker slot live in the dashboard state the seam reads.
+
+    The seam's AutoNudge view lists only the loops on a live slot this app owns, so
+    a loop on the key is this spec's only while its worker is (``app`` stamps it).
+    """
+    key = r._slot_key("demo")
+    return use_dashboard_state(_State(**{key: _Slot(key, app=app)}))
+
+
 class TestExecLoopLookup:
-    def test_no_autonudge_module_means_no_loop_id(self):
-        with mock.patch.object(r, "_autonudge_instance", None):
+    def test_no_chat_slot_seam_means_no_loop_id(self, bound_ctx):
+        # A gateway without ``ctx.chat_slots`` gives this app no AutoNudge view, so
+        # even a live loop on the key is not reported.
+        _demo_worker_is_live()
+        with (
+            _autonudge(_demo_loop(id="loop-7", active=True)),
+            mock.patch.object(bound_ctx, "chat_slots", None),
+        ):
             assert r._exec_loop_id("demo") is None
             assert r._exec_loop_active("demo") is False
 
     def test_no_running_service_means_no_loop_id(self):
+        _demo_worker_is_live()
         with _autonudge(svc_missing=True):
             assert r._exec_loop_id("demo") is None
             assert r._exec_loop_active("demo") is False
 
     def test_no_loop_for_this_slot(self):
+        _demo_worker_is_live()
         with _autonudge(None):
             assert r._exec_loop_id("demo") is None
             assert r._exec_loop_active("demo") is False
 
     def test_a_live_loop_reports_its_id(self):
-        with _autonudge(SimpleNamespace(id="loop-7", active=True)):
+        _demo_worker_is_live()
+        with _autonudge(_demo_loop(id="loop-7", active=True)):
             assert r._exec_loop_id("demo") == "loop-7"
             assert r._exec_loop_active("demo") is True
 
+    @pytest.mark.parametrize("app", [None, "other-app"], ids=["unscoped", "foreign"])
+    def test_a_loop_on_a_slot_this_app_does_not_hold_is_not_reported(self, app):
+        _demo_worker_is_live(app=app)
+        with _autonudge(_demo_loop(id="loop-7", active=True)):
+            assert r._exec_loop_id("demo") is None
+            assert r._exec_loop_active("demo") is False
+
     def test_a_loop_with_no_id_is_reported_as_none(self):
-        with _autonudge(SimpleNamespace(id="", active=True)):
+        _demo_worker_is_live()
+        with _autonudge(_demo_loop(id="", active=True)):
             assert r._exec_loop_id("demo") is None
 
     def test_a_deactivated_loop_is_not_active(self):
         # The loop is CAPPED, and the service deactivates it without telling this
         # app -- so the index's status cannot be trusted by itself.
-        with _autonudge(SimpleNamespace(id="loop-7", active=False)):
+        _demo_worker_is_live()
+        with _autonudge(_demo_loop(id="loop-7", active=False)):
             assert r._exec_loop_active("demo") is False
 
     def test_a_raising_lookup_is_swallowed(self):
+        _demo_worker_is_live()
         svc = mock.MagicMock()
         svc.get_by_slot.side_effect = RuntimeError("store down")
-        with mock.patch.object(r, "_autonudge_instance", lambda: svc):
+        with mock.patch("kiro_crew.autonudge.get_instance", lambda: svc):
             assert r._exec_loop_id("demo") is None
             assert r._exec_loop_active("demo") is False
 
@@ -1312,12 +1429,14 @@ class TestRemoveNudgeLoop:
     async def test_a_pinned_caller_that_captured_nothing_removes_nothing(
         self, tmp_path, monkeypatch
     ):
+        _demo_worker_is_live()
         async with _real_nudge(tmp_path / "nudge", monkeypatch) as (svc, loop):
             await r._remove_nudge_loop("demo", only_loop_id=None)
             assert svc.get_by_slot(r._slot_key("demo")).id == loop.id
 
     @pytest.mark.asyncio
     async def test_an_unpinned_removal_takes_whatever_loop_is_there(self, tmp_path, monkeypatch):
+        _demo_worker_is_live()
         async with _real_nudge(tmp_path / "nudge", monkeypatch) as (svc, loop):
             with mock.patch.object(svc, "remove", wraps=svc.remove) as remove:
                 await r._remove_nudge_loop("demo", stop_reason="spec_deleted")
@@ -1326,7 +1445,8 @@ class TestRemoveNudgeLoop:
 
     @pytest.mark.asyncio
     async def test_a_removal_failure_propagates_rather_than_reporting_success(self):
-        patcher = _autonudge(SimpleNamespace(id="loop-7"))
+        _demo_worker_is_live()
+        patcher = _autonudge(_demo_loop(id="loop-7"))
         patcher.svc.remove.side_effect = OSError("store unwritable")  # type: ignore[attr-defined]
         with patcher, pytest.raises(OSError):
             await r._remove_nudge_loop("demo", only_loop_id="loop-7")

@@ -31,7 +31,7 @@ from ..repository import (
     _slot_key,
     _unmark_deleting,
 )
-from ..runtime import _teardown_worker_slot
+from ..runtime import _live_slot, _teardown_worker_slot
 from .dispatch_claims import _execution_stop_barrier
 from .execution_state import _exec_loop_id, _remove_nudge_loop
 from .request_identity import (
@@ -113,7 +113,7 @@ async def _handle_delete(request: web.Request) -> web.Response:
         # message, so nothing new can appear between here and the teardown.
         state = request.app.get("state")
         doomed_loop_id = _exec_loop_id(name)
-        doomed_slot = state.get_slot(_slot_key(name)) if state is not None else None
+        doomed_slot = _live_slot(state, _slot_key(name))
         doomed_slots = claimed_slot_keys.runtime_slots(state, doomed_slot)
         if not doomed_slots:
             # Preserve the teardown boundary even when no runtime slot exists.

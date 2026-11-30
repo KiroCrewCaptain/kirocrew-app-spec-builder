@@ -8,10 +8,12 @@ spec never inherits a deleted one's conversation.
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import contextlib
 import inspect
 import os
-import sys
+import textwrap
 import threading
 import types
 from pathlib import Path
@@ -27,9 +29,27 @@ from tests.routes_helpers import (  # noqa: F401
     _make_client,
     _never_touch_the_real_state,
     _noop_await,
+    _NoopState,
     _redirect_state,
 )
 from kiro_crew.testing.wait import default_timeout
+
+
+def _close_by_gateway(monkeypatch, *, fail: BaseException | None = None) -> list[str]:
+    """The gateway's slot close (``chat_handlers.close_slot``), which the seam's
+    ``archive`` runs: records each key it is asked to close and pops it from the
+    registry as the real close does, or raises *fail* (a close that did not commit)."""
+    closed: list[str] = []
+
+    async def _close(state, _slot, key):
+        closed.append(key)
+        if fail is not None:
+            raise fail
+        state._slots.pop(key, None)
+
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _close)
+    return closed
+
 
 # ── handlers offload filesystem work; delete tears down the slot ─────────────
 
@@ -38,30 +58,32 @@ from kiro_crew.testing.wait import default_timeout
 
 
 @pytest.mark.asyncio
-async def test_delete_cancels_and_removes_the_worker_slot(tmp_path):
+async def test_delete_cancels_and_removes_the_worker_slot(monkeypatch):
     """The reported leak: delete removed the nudge loop and the index entry but
     left the in-flight turn ALIVE, so the agent kept editing the user's files
     after they deleted the spec — and re-creating the same name resurrected the
     old transcript, since get_or_create_slot keys off the slot name."""
     cancelled = {"v": False}
+    started = asyncio.Event()
 
-    class _Task:
-        def cancel(self):
+    async def _turn():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
             cancelled["v"] = True
+            raise
 
-        def __await__(self):
-            async def _done():
-                return None
-
-            return _done().__await__()
+    key = routes._slot_key("doomed")
 
     class _Slot:
         _app = "spec-builder"
         running = True
-        task = _Task()
+        task = None
 
     slot = _Slot()
-    slots = {"spec-builder-doomed": slot}
+    slot.key = key
+    slots = {key: slot}
 
     class _State:
         _slots = slots
@@ -69,9 +91,16 @@ async def test_delete_cancels_and_removes_the_worker_slot(tmp_path):
         def get_slot(self, key):
             return slots.get(key)
 
+    closed = _close_by_gateway(monkeypatch)
+    slot.task = asyncio.ensure_future(_turn())
+    await asyncio.wait_for(started.wait(), timeout=default_timeout())
+
     await routes._teardown_worker_slot(_State(), "doomed")
     assert cancelled["v"] is True, "in-flight turn was not cancelled"
-    assert "spec-builder-doomed" not in slots, "slot left in the registry"
+    # Removed by the gateway's own close, which the seam's archive runs once the
+    # cancelled turn has ended.
+    assert closed == [key], "the slot was not closed"
+    assert key not in slots, "slot left in the registry"
 
 
 @pytest.mark.asyncio
@@ -101,7 +130,7 @@ async def test_delete_commits_the_index_before_closing_the_session(tmp_path, mon
         raise OSError("index write failed")
 
     monkeypatch.setattr(routes, "_mutate_index", _boom)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: None)
 
     class _Slot:
         key = "spec-builder-keepme"
@@ -197,16 +226,34 @@ async def test_create_does_not_inherit_a_deleted_specs_conversation(tmp_path, mo
         seen.append(adopt_closed)
         return None
 
-    monkeypatch.setattr(routes, "rehydrate_slot_from_history_async", _spy)
+    # The gateway's restore, which the seam's ``restore`` runs.
+    monkeypatch.setattr(
+        "kiro_crew.dashboard.chat_persistence.rehydrate_slot_from_history_async", _spy
+    )
+
+    class _SavedAsOurs:
+        """A saved transcript under every key, recording this app as its owner: the
+        seam restores only a transcript this app owns."""
+
+        def get_metadata(self, _history_key):
+            return {"app": routes.APP_NAME}
+
+        def read_messages(self, _history_key):
+            return []
 
     class _State:
+        conversation_log = _SavedAsOurs()
+
         def get_slot(self, key):
             return None
 
         def get_or_create_slot(self, name, app=""):
             return types.SimpleNamespace(key=name, _app=app, project="", messages=[], _titled=False)
 
-    meta = {"working_dir": str(tmp_path), "spec_dir": str(tmp_path / "s")}
+    # A subdirectory: the seam refuses a project that overlaps the data home.
+    working_dir = tmp_path / "wd"
+    working_dir.mkdir()
+    meta = {"working_dir": str(working_dir), "spec_dir": str(working_dir / "s")}
     await routes._ensure_worker_slot(_State(), "reused-name", meta, adopt_closed=False)
     assert seen == [False], "a fresh spec was offered closed history"
 
@@ -256,13 +303,8 @@ async def test_delete_restores_the_spec_when_archiving_fails(tmp_path, monkeypat
 
     state = _State()
     monkeypatch.setattr(routes, "_remove_nudge_loop", lambda *a, **k: _noop_await([]))
-
-    async def _archive_boom(*_a, **_k):
-        raise OSError("history volume is full")
-
-    import kiro_crew.dashboard.chat_persistence as cp
-
-    monkeypatch.setattr(cp, "save_slot_off_loop", _archive_boom)
+    # The gateway's close, which the seam's archive runs, does not commit.
+    closed = _close_by_gateway(monkeypatch, fail=OSError("history volume is full"))
 
     client.app["state"] = state
     await client.start_server()
@@ -275,7 +317,8 @@ async def test_delete_restores_the_spec_when_archiving_fails(tmp_path, monkeypat
     index = routes._load_index()
     assert "keepme" in index, "the spec was dropped although its chat was never archived"
     assert index["keepme"]["spec_dir"] == str(spec_dir), "the entry came back altered"
-    # The slot is back in the registry, so the conversation is still reachable.
+    assert closed == [routes._slot_key("keepme")], "the archive never reached the close"
+    # The slot is still in the registry, so the conversation is still reachable.
     assert state.get_slot(routes._slot_key("keepme")) is slot
 
 
@@ -646,7 +689,8 @@ def test_delete_reserves_before_it_captures_the_runtime():
     fresh session kept running. Asserts on the ORDER of the calls."""
     src = inspect.getsource(routes._handle_delete)
     reserve = src.index("_mark_deleting(")
-    for later in ("state.get_slot(", "_exec_loop_id(", "_remove_nudge_loop("):
+    # The slot capture reads this app's live slot through the chat slot seam.
+    for later in ("_live_slot(state, ", "_exec_loop_id(", "_remove_nudge_loop("):
         assert reserve < src.index(later), (
             f"{later} is captured before the delete reservation: a slot created in "
             "that window would survive the teardown"
@@ -750,7 +794,8 @@ def _relaunchable_slot(*, running: bool = True):
             seen["synthesis_at_cancel"] = slot._pending_synthesis
 
         def done(self):
-            return False
+            # A turn that ends on its cancel, as a well-behaved provider's does.
+            return seen["cancelled"]
 
     class _Slot:
         # Both derived from the module, never hardcoded: the ownership check
@@ -823,57 +868,88 @@ async def test_delete_discards_queued_work_before_cancelling(monkeypatch):
     """Delete has the same exposure, and worse: the successor turn would write
     into a spec directory the request is about to archive."""
     slot, seen = _relaunchable_slot()
+    state = _state_with(slot, seen)
+    closed = _close_by_gateway(monkeypatch)
 
-    async def _saved(*a, **k):
-        return None
-
-    monkeypatch.setitem(
-        sys.modules,
-        "kiro_crew.dashboard.chat_persistence",
-        types.SimpleNamespace(save_slot_off_loop=_saved),
-    )
-    assert await routes._teardown_worker_slot(_state_with(slot, seen), _RELAUNCH_SPEC) is True
+    assert await routes._teardown_worker_slot(state, _RELAUNCH_SPEC) is True
 
     assert seen["cancelled"] is True, "the in-flight turn was not cancelled"
     assert seen["queue_at_cancel"] == [], "queued message survived into the cancel"
     assert seen["steers_at_cancel"] == [], "pending steer survived into the cancel"
     assert seen["synthesis_at_cancel"] is False, "pending synthesis survived into the cancel"
+    assert closed == [slot.key], "the archive did not reach the gateway's close"
 
 
-def test_discard_covers_every_relaunch_source():
-    """All three sources, or the ones left behind still start a successor."""
+def test_the_seam_discard_covers_every_relaunch_source():
+    """All three sources, or the ones left behind still start a successor.
+
+    The app no longer clears them itself: both stop helpers hand the slot to the chat
+    slot seam (``stop_turn`` / ``archive``), whose ``discard_queued`` is this clear.
+    """
     slot, _ = _relaunchable_slot()
-    routes._discard_queued_work(slot)
+    routes._slots().discard_queued(slot)
     assert slot._queue == []
     assert slot._pending_steers == []
     assert slot._pending_synthesis is False
 
 
-def test_discard_tolerates_a_slot_without_the_attributes():
-    """A foreign or half-built slot must not make teardown raise."""
-    routes._discard_queued_work(types.SimpleNamespace())
+@pytest.mark.asyncio
+async def test_teardown_tolerates_a_slot_without_the_queue_attributes(monkeypatch):
+    """A foreign or half-built slot must not make teardown raise.
+
+    A half-built slot of this app (no queue, steers or synthesis flag) is still
+    archived; a foreign slot under the key is left alone, open and registered.
+    """
+    key = routes._slot_key(_RELAUNCH_SPEC)
+    closed = _close_by_gateway(monkeypatch)
+
+    half_built = types.SimpleNamespace(key=key, _app=routes.APP_NAME, task=None)
+    assert await routes._teardown_worker_slot(_NoopState(half_built), _RELAUNCH_SPEC) is True
+    assert closed == [key], "the half-built slot was not archived"
+
+    foreign = types.SimpleNamespace(key=key, _app="some-other-app", task=None)
+    state = _NoopState(foreign)
+    assert (
+        await routes._teardown_worker_slot(state, _RELAUNCH_SPEC, require_archive=True) is True
+    )
+    assert closed == [key], "a foreign slot was closed"
+    assert state.get_slot(key) is foreign
 
 
-def test_both_stop_helpers_discard_before_they_stop():
-    """Source guard on the ORDER: the discard must precede every stop in both
-    helpers. Asserts on the calls, not on a comment."""
-    for fn in (routes._halt_active_turn, routes._teardown_worker_slot):
-        src = inspect.getsource(fn)
-        # The seam branch hands the whole sequence to ``ctx.chat_slots``, whose own
-        # order Kiro Crew pins (test_app_chat_slot_sdk.py); the guard reads the
-        # fallback that follows it.
-        seam = src.index("_host.chat_slots()")
-        src = src[src.index("return True", seam) :]
-        assert "_discard_queued_work(" in src, f"{fn.__name__} does not discard queued work"
-        discard = src.index("_discard_queued_work(")
-        for stop in ("task.cancel()", "stop_turn("):
-            at = src.find(stop)
-            if at == -1:
-                continue
-            assert discard < at, (
-                f"{fn.__name__}: _discard_queued_work must precede {stop} -- clearing "
-                "afterwards races _run_chat's end-of-turn block"
+def _attribute_calls(fn) -> list[tuple[str, str]]:
+    """``(receiver, method)`` for every ``receiver.method(...)`` call in *fn*."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    return [
+        (ast.unparse(node.func.value), node.func.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    ]
+
+
+def test_both_stop_helpers_hand_the_stop_to_the_seam():
+    """Source guard on WHO stops: the discard must precede every stop in both helpers,
+    so neither may stop the turn itself.
+
+    The chat slot seam's ``stop_turn`` and ``archive`` drop queued work before they
+    stop anything (Kiro Crew pins that order in test_app_chat_slot_sdk.py, and the
+    Pause/Delete tests above pin it at this app's door). A helper that cancelled the
+    task, stopped the session or closed the slot on its own would race _run_chat's
+    end-of-turn block again. Asserts on the calls, not on a comment.
+    """
+    halt = _attribute_calls(routes._halt_active_turn)
+    teardown = _attribute_calls(routes._teardown_worker_slot)
+    assert ("_slots()", "stop_turn") in halt, "Pause no longer stops through the seam"
+    assert ("slots", "archive") in teardown, "Delete no longer archives through the seam"
+    for fn, calls in ((routes._halt_active_turn, halt), (routes._teardown_worker_slot, teardown)):
+        for receiver, method in calls:
+            assert method != "cancel", f"{fn.__name__} cancels a task itself ({receiver})"
+            assert method not in ("close_slot", "save_slot_off_loop"), (
+                f"{fn.__name__} closes or saves the slot itself ({receiver}.{method})"
             )
+            if method == "stop_turn":
+                assert receiver == "_slots()", (
+                    f"{fn.__name__} stops the session itself ({receiver}.stop_turn)"
+                )
 
 
 @pytest.mark.asyncio
@@ -883,9 +959,11 @@ async def test_partial_slot_teardown_keeps_the_delete_reserved(tmp_path, monkeyp
     spec_dir, slot_key = _decision_spec(tmp_path)
     stale_slot_key = "spec-builder-s-feedbeef"
     routes._OBSERVED_SPEC_DIRS[stale_slot_key] = routes._decision_key(spec_dir)
+    # Both this app's own: the seam answers no other slot, so a foreign one is never
+    # captured for teardown at all.
     slots = {
-        slot_key: types.SimpleNamespace(key=slot_key),
-        stale_slot_key: types.SimpleNamespace(key=stale_slot_key),
+        slot_key: types.SimpleNamespace(key=slot_key, _app=routes.APP_NAME),
+        stale_slot_key: types.SimpleNamespace(key=stale_slot_key, _app=routes.APP_NAME),
     }
 
     class _State:

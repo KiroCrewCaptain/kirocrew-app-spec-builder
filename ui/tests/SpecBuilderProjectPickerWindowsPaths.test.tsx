@@ -17,9 +17,10 @@ import { resolve } from 'node:path'
 import ProjectPicker from '../src/components/ProjectPicker'
 
 const browse = vi.hoisted(() => vi.fn())
+const recentProjects = vi.hoisted(() => vi.fn())
 vi.mock('../src/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api')>()
-  return { ...actual, specApi: { ...actual.specApi, browse } }
+  return { ...actual, specApi: { ...actual.specApi, browse, recentProjects } }
 })
 
 const WIN = 'C:\\Users\\u\\work\\myrepo'
@@ -48,18 +49,20 @@ function renderPicker(value: string) {
 beforeEach(() => {
   localStorage.clear()
   browse.mockReset()
+  recentProjects.mockReset().mockResolvedValue([])
 })
 
 describe('the Spec Builder project picker names a project by its folder', () => {
   it.each(CASES)('the selected project %s shows %s beside its path', (project, name) => {
-    browse.mockResolvedValue({ path: '', parent: '', dirs: [], recents: [] })
+    browse.mockResolvedValue({ path: '', parent: '', dirs: [] })
     renderPicker(project)
     const field = screen.getByRole('button', { name: `Project folder: ${project} — change` })
     expect(field.querySelector('.font-semibold')?.textContent).toBe(name)
   })
 
   it.each(CASES)('the recent project %s shows %s', async (project, name) => {
-    browse.mockResolvedValue({ path: '', parent: '', dirs: [], recents: [project] })
+    browse.mockResolvedValue({ path: '', parent: '', dirs: [] })
+    recentProjects.mockResolvedValue([project])
     renderPicker('')
     fireEvent.click(screen.getByRole('button', { name: 'Choose a project folder' }))
     const recent = await screen.findByRole('button', { name: `Use recent project ${project}` })

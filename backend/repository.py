@@ -14,33 +14,26 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import _host
-from ._host import (  # noqa: F401
+from ._host import (
     RENAME_NOREPLACE_AVAILABLE,
     atomic_write,
     config_dir,
-    rename_noreplace,
-    strip_extended_length_prefix,
+    fd_real_path,
+    is_sensitive_path,
+    read_bytes_nofollow,
 )
 from .parsers import (
     _SLOT_KEY_RE,
     _decision_key,
     _entry_is_usable,
+    _loads_settings_json,
     _owns_slot_key,
+    _plain_path,
     _redact,
     _refuses,
+    _settings_encoding_problem,
     _usable_name,
-    is_sensitive_path,
 )
-
-# Each is ``None`` on a gateway that does not provide it (see ``_host``), and the
-# code that needs it then refuses: no git without the sandbox or the critical
-# audit record, no spec document served without the no-follow reader.
-sel = _host.sel
-fd_real_path = _host.fd_real_path
-safe_read_file_bytes_nolink = _host.safe_read_file_bytes_nolink
-create_subprocess_limited = _host.create_subprocess_limited
-sandboxed_spawn_argv = _host.sandboxed_spawn_argv
-shielded_prepare_off_loop = _host.shielded_prepare_off_loop
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 APP_NAME = _host.APP_NAME
@@ -113,43 +106,36 @@ def _audit_tool(
     rc: int | None = None,
     critical: bool = False,
 ) -> bool:
-    """Record a tool-invocation lifecycle event for a process this app spawns.
+    """Record a lifecycle event for a git process this app spawns.
 
     BLOCKING when ``critical`` — call it via ``asyncio.to_thread``.
 
-    Coarse by design: the git SUBCOMMAND and working directory, never the full
-    argv (a branch name derives from user input).
+    One ``spec-builder.git`` row through ``ctx.audit`` (an ``api_access`` row,
+    caller ``app:spec-builder``) whose outcome is the lifecycle step and whose
+    resources name the git SUBCOMMAND and working directory: coarse by design, never
+    the full argv (a branch name derives from user input).
 
     Returns False when the event could NOT be recorded. The "invoked" event is a
-    precondition for spawning git, not a nice-to-have: with SEL missing or its log
+    precondition for spawning git, not a nice-to-have: with the audit log missing or
     unwritable, a swallowed failure meant this app ran git on the user's repository
-    with no tool-invocation trail at all. Outcome events stay best-effort — the
-    process has already run by then, and losing the outcome must not turn a
-    successful command into an error.
+    with no trail at all. Outcome events stay best-effort — the process has already
+    run by then, and losing the outcome must not turn a successful command into an
+    error.
 
-    ``critical`` is what makes the gate real. The default path ENQUEUES the event and
-    a background writer flushes it, so a truthy return only proved the enqueue did not
-    raise -- the record could still be dropped when the log is unwritable, leaving git
-    to run unaudited. ``critical=True`` writes synchronously and re-raises a
-    filesystem failure (see ``SecurityEventLog.log_tool_invocation``), so False here
-    means the record genuinely did not land.
+    ``critical`` is what makes the gate real. The default path (``ctx.audit.record``)
+    ENQUEUES the event and a background writer flushes it, so it only proves the
+    enqueue did not raise. ``critical=True`` writes through
+    ``ctx.audit.record_or_raise``, synchronously, and a failure there raises, so
+    False here means the record genuinely did not land.
     """
-    if sel is None:
-        return False
+    resources = f"{subcommand} in {_redact(cwd)}" + (f" (rc {rc})" if rc is not None else "")
+    if not critical:
+        _host.audit("git", outcome, resources, error=error)
+        return True
     try:
-        sel().log_tool_invocation(
-            session_key="",
-            source=f"app:{APP_NAME}",
-            tool_name="git",
-            tool_kind="subprocess",
-            outcome=outcome,
-            resources=_redact(cwd),
-            error=error,
-            metadata={"subcommand": subcommand, **({"rc": rc} if rc is not None else {})},
-            critical=critical,
-        )
+        _host.audit_or_raise("git", outcome, resources)
     except Exception:
-        logger.warning("SEL tool audit failed for git %s", subcommand, exc_info=True)
+        logger.warning("SEL audit failed for git %s", subcommand, exc_info=True)
         return False
     return True
 
@@ -184,9 +170,21 @@ def _load_settings() -> dict:
     worker on the backend default and surfaces a notice when a pick stops being
     served.
     """
+    path = _settings_path()
     try:
-        data = json.loads(_settings_path().read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raw = path.read_bytes()
+    except OSError:
+        return {"base_path": "", "model": ""}
+    # A Windows editor may save UTF-16 (PowerShell 5.1's ``Out-File`` default):
+    # it cannot be decoded, so it is named, and the ignored setting is not silent.
+    problem = _settings_encoding_problem(raw)
+    if problem is not None:
+        logger.warning("Ignoring %s: %s", path, problem)
+        return {"base_path": "", "model": ""}
+    try:
+        # One leading UTF-8 mark (``Set-Content -Encoding UTF8``) is dropped.
+        data = _loads_settings_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return {"base_path": "", "model": ""}
     if not isinstance(data, dict):
         return {"base_path": "", "model": ""}
@@ -754,8 +752,8 @@ def _contained(child: Path, root: Path) -> bool:
     # Windows' ``\\?\`` prefix folded off both sides first: one ``realpath``
     # can keep it while the other does not, and the lone prefix would read as an
     # escape. Lexical only.
-    plain_child = strip_extended_length_prefix(os.path.realpath(child))
-    plain_root = strip_extended_length_prefix(os.path.realpath(root))
+    plain_child = _plain_path(os.path.realpath(child))
+    plain_root = _plain_path(os.path.realpath(root))
     try:
         Path(plain_child).relative_to(Path(plain_root))
         return True
@@ -988,17 +986,15 @@ def _spec_file(spec_dir: Path, fname: str) -> Path | None:
 def _read_spec_text(spec_dir: Path, fname: str) -> str | None:
     """Read one spec file safely, or ``None`` when absent/unsafe/unreadable.
 
-    ``safe_read_file_bytes_nolink`` opens with ``O_NOFOLLOW`` and validates the
-    descriptor itself. The spec-writing agent can replace a path between a name
+    The backend SDK's ``read_bytes_nofollow`` opens with ``O_NOFOLLOW`` and validates
+    the descriptor itself. The spec-writing agent can replace a path between a name
     check and an open, so the inode validated must be exactly the inode read.
 
     Capped at ``_MAX_SPEC_BYTES``: these are markdown documents, and an
     oversized file should not be inlined into a JSON response.
     """
-    if safe_read_file_bytes_nolink is None:  # pragma: no cover - fail closed
-        return None
     try:
-        raw = safe_read_file_bytes_nolink(
+        raw = read_bytes_nofollow(
             str(spec_dir / fname),
             within_root=str(spec_dir),
             max_bytes=_MAX_SPEC_BYTES,
@@ -1046,7 +1042,7 @@ def _open_verified_dir(spec_dir: Path) -> tuple[Path, int] | None:
     mutations use the same descriptor whose identity was authorized here.
     """
     real_dir = _verified_spec_dir(spec_dir)
-    if real_dir is None or not _CAN_PIN_DIR or fd_real_path is None:
+    if real_dir is None or not _CAN_PIN_DIR:
         return None
     try:
         dir_fd = os.open(
@@ -1083,7 +1079,7 @@ def _create_open_verified_dir(spec_dir: Path) -> tuple[Path, int, int] | None:
             os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
             dir_fd=parent_fd,
         )
-        opened_path = fd_real_path(dir_fd) if fd_real_path is not None else None
+        opened_path = fd_real_path(dir_fd)
         expected = os.path.normcase(str(spec_dir))
         if opened_path is None or os.path.normcase(os.path.normpath(opened_path)) != expected:
             os.close(dir_fd)
@@ -1098,17 +1094,3 @@ def _create_open_verified_dir(spec_dir: Path) -> tuple[Path, int, int] | None:
     finally:
         if parent_fd >= 0:
             os.close(parent_fd)
-
-
-def _read_recent_projects() -> list[str]:
-    """The dashboard's recent-projects list, filtered to existing directories.
-
-    BLOCKING -- call via ``asyncio.to_thread``.
-    """
-    try:
-        data = json.loads((config_dir() / "recent_projects.json").read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(data, list):
-        return []
-    return [p for p in data if isinstance(p, str) and Path(p).is_dir()][:10]

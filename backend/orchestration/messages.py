@@ -15,7 +15,6 @@ from typing import Any
 
 from aiohttp import web
 
-from .._host import normalize_send_id
 from ..decisions import (
     _CLAIM_ALIAS_CONFLICT,
     _CLAIM_FULL,
@@ -96,7 +95,10 @@ async def _handle_message(request: web.Request) -> web.Response:
     if not text:
         return web.json_response({"code": "text_required", "error": "text required"}, status=400)
     meta = body.get("meta")
-    send_id = normalize_send_id(meta.get("sendId")) if isinstance(meta, dict) else None
+    # The chat embed's send-correlation id rides on the user row as it arrives: the
+    # seam's ``send`` checks it with the dashboard's own rule (its shape, then no
+    # credential in it) and drops one that fails, before anything stores it.
+    send_id = meta.get("sendId") if isinstance(meta, dict) else None
     state = request.app["state"]
     # Re-reading commit BEFORE dispatch: the body read above awaits, so a
     # concurrent DELETE can land in that window. Stamping through the mutator
@@ -501,7 +503,7 @@ async def _handle_message(request: web.Request) -> web.Response:
             pastes = meta.get("pastes") if isinstance(meta, dict) else None
             message_meta = {
                 **({"pastes": pastes} if isinstance(pastes, list) and pastes else {}),
-                **({"sendId": send_id} if send_id else {}),
+                **({"sendId": send_id} if send_id is not None else {}),
             }
             turn = _dispatch_turn(
                 state,

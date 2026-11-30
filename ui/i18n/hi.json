@@ -151,6 +151,7 @@
           "active": "सक्रिय",
           "agent_working": "एजेंट काम कर रहा है",
           "an_agent_is_working": "एक एजेंट काम कर रहा है",
+          "archived": "संग्रहित",
           "filter_specs": "spec फ़िल्टर करें",
           "filter_specs_by_name": "नाम से spec फ़िल्टर करें",
           "new_spec": "नया spec",
@@ -217,11 +218,6 @@
         "detailOverflowMenu": {
           "more_actions": "और कार्रवाइयां"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "संग्रहित"
       }
     }
   },

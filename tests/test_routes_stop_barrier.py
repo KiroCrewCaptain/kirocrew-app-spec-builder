@@ -16,24 +16,54 @@ from pathlib import Path
 
 import pytest
 
+from harness import use_dashboard_state
 from tests.routes_facade import routes
 
 # _never_touch_the_real_state is an autouse fixture: pytest finds it by the name bound here.
 from tests.routes_helpers import (  # noqa: F401
     _BASE,
     _decision_spec,
+    _IdleSlot,
     _make_client,
     _never_touch_the_real_state,
+    _NoopState,
     _redirect_state,
     _slot_stub,
 )
 from kiro_crew.testing.wait import await_until
+
+#: The live AutoNudge service and the arm chokepoint, at the host modules the chat
+#: slot seam reads them from when it runs.
+_AUTONUDGE = "kiro_crew.autonudge.get_instance"
+_AUTHORIZE = "kiro_crew.autonudge_authz.authorize_and_add_nudge"
 
 
 class _NoConfiguredOwner:
     """The standalone-local state shape: no owner configured yet."""
 
     owner_id = ""
+
+
+class _IdleNudges:
+    """A running AutoNudge service that holds no loop."""
+
+    def get_by_slot(self, _key):
+        return None
+
+    def list_all(self):
+        return []
+
+    async def remove(self, _loop_id, *, stop_reason=""):
+        return False
+
+
+def _live_worker(slot_key: str) -> None:
+    """Make *slot_key* a live slot of this app in the gateway's dashboard state.
+
+    The chat slot seam's AutoNudge view lists and finds a loop only on a live slot
+    this app owns, so a loop under test sits on one.
+    """
+    use_dashboard_state(_NoopState(_IdleSlot(slot_key)))
 
 
 @pytest.mark.asyncio
@@ -92,8 +122,8 @@ async def test_stop_that_finishes_before_handoff_gets_the_lock_prevents_dispatch
 
     monkeypatch.setattr(routes, "_ensure_worker_slot", _hold_after_claim)
     monkeypatch.setattr(routes, "_halt_execution", _halted)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    monkeypatch.setattr(_AUTONUDGE, lambda: _IdleNudges())
+    monkeypatch.setattr(_AUTHORIZE, _authorized)
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
 
     handoff = None
@@ -353,7 +383,9 @@ async def test_restored_execution_loop_blocks_dispatch_after_identity_rewrite(
         def get_by_slot(self, key):
             return loop if key == old_slot else None
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    # The restored loop's worker slot is live and this app's, so the seam's view lists it.
+    _live_worker(old_slot)
 
     routes._save_index({"t": {"spec_dir": old_dir, "slot_key": new_slot}})
     assert routes._reserve_pending_dispatch(old_dir, new_slot, "t") == ""
@@ -392,7 +424,9 @@ async def test_restored_execution_loop_keeps_rewritten_same_directory_executing(
         def get_by_slot(self, key):
             return loop if key == old_slot else None
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    # The restored loop's worker slot is live and this app's, so the seam's view lists it.
+    _live_worker(old_slot)
     meta = {"spec_dir": spec_dir, "slot_key": new_slot, "status": "executing"}
     routes._save_index({"t": meta})
 
@@ -477,7 +511,9 @@ async def test_unrelated_teardown_does_not_capture_a_surviving_name_with_bad_slo
         def get_by_slot(self, key):
             return loop if key == old_slot else None
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    # Live and this app's, so the seam's view lists the loop and the scan judges it.
+    _live_worker(old_slot)
     routes._save_index({"s": {"spec_dir": old_dir, "slot_key": old_slot}})
     routes._save_index(
         {
@@ -511,7 +547,9 @@ def test_targeted_cleanup_finds_an_inactive_loop_after_a_valid_slot_rewrite(tmp_
         def list_all(self):
             return [loop]
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    # Live and this app's, so the seam's view lists the retained loop.
+    _live_worker(old_slot)
     routes._save_index({"s": {"spec_dir": spec_dir, "slot_key": new_slot}})
 
     assert routes._matching_execution_loops("", "", set(), include_orphans=True) == {}
@@ -544,7 +582,9 @@ def test_inactive_indexed_loop_does_not_block_a_new_dispatch(tmp_path, monkeypat
         def get_by_slot(self, key):
             return loop if key == slot_key else None
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    # Live and this app's, so the seam's view lists the inactive loop.
+    _live_worker(slot_key)
     routes._save_index({"s": {"spec_dir": spec_dir, "slot_key": slot_key}})
 
     assert not routes._dispatch_claim_conflicts(spec_dir, slot_key, "s")
@@ -841,8 +881,12 @@ async def test_teardown_targets_an_idle_published_autonudge_after_identity_rewri
     async def _archived(*_args, **_kwargs):
         return True
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
     monkeypatch.setattr(routes, "_teardown_worker_slot", _archived)
+    # Set before the published turn ends: the chat slot seam's AutoNudge view reads the
+    # gateway's dashboard state, and lists the loop only while its slot is live there,
+    # so the claim's done callback sees the idle loop and keeps the claim.
+    client.app["state"] = _State()
     if with_claim:
         claim, refusal = routes._reserve_execution_claim(
             routes._decision_key(spec_dir), old_slot_key, "s"
@@ -864,7 +908,6 @@ async def test_teardown_targets_an_idle_published_autonudge_after_identity_rewri
     )
     routes._save_index({"t": rewritten})
 
-    client.app["state"] = _State()
     await client.start_server()
     try:
         body = {
@@ -914,12 +957,17 @@ async def test_stop_arriving_during_authorization_unwinds_before_dispatch(tmp_pa
         def get_or_create_slot(self, _key, app=""):
             return slot
 
-    loop = types.SimpleNamespace(id="loop-authorization", active=False)
+    # On the spec's worker slot, which is live and this app's: the chat slot seam's
+    # AutoNudge view finds and removes only such a loop.
+    loop = types.SimpleNamespace(id="loop-authorization", active=False, slot_key=slot_key)
     removed: list[str] = []
 
     class _Svc:
         def get_by_slot(self, _key):
             return loop if loop.active else None
+
+        def list_all(self):
+            return [loop] if loop.active else []
 
         async def remove(self, loop_id, *, stop_reason=""):
             removed.append(loop_id)
@@ -947,8 +995,8 @@ async def test_stop_arriving_during_authorization_unwinds_before_dispatch(tmp_pa
             yield claimed_slot_keys
 
     dispatched: list[str] = []
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    monkeypatch.setattr(_AUTONUDGE, lambda: _Svc())
+    monkeypatch.setattr(_AUTHORIZE, _authorized)
     monkeypatch.setattr(routes, "_halt_execution", _halted)
     monkeypatch.setattr(routes, "_execution_stop_barrier", _observed_barrier)
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))

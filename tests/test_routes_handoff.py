@@ -34,7 +34,40 @@ from tests.routes_helpers import (  # noqa: F401
     _redirect_state,
     _slot_stub,
 )
-from harness import mount
+from harness import mount, use_dashboard_state
+
+
+def _live_autonudge(monkeypatch, service) -> None:
+    """Serve *service* as the running AutoNudge (``None``: it is not running).
+
+    At its host module: ``ctx.chat_slots`` reads ``get_instance()`` when it runs, for
+    every loop lookup (``nudges()``) and for the arm (``arm_nudge``).
+    """
+    monkeypatch.setattr("kiro_crew.autonudge.get_instance", lambda: service)
+
+
+def _arm_with(monkeypatch, authorize) -> None:
+    """Answer the arm with *authorize*, at the chokepoint the seam's ``arm_nudge`` calls.
+
+    ``kiro_crew.autonudge_authz.authorize_and_add_nudge``, the one ``POST
+    /api/autonudge`` uses: ``arm_nudge`` checks the slot is this app's live one first,
+    then calls it with keyword arguments only.
+    """
+    monkeypatch.setattr("kiro_crew.autonudge_authz.authorize_and_add_nudge", authorize)
+
+
+def _close_by_gateway(monkeypatch) -> list[str]:
+    """The gateway's slot close (``chat_handlers.close_slot``), which the seam's
+    ``archive`` runs: records each key it closes and pops it, as the real close does."""
+    closed: list[str] = []
+
+    async def _close(state, _slot, key):
+        closed.append(key)
+        state._slots.pop(key, None)
+
+    monkeypatch.setattr("kiro_crew.dashboard.chat_handlers.close_slot", _close)
+    return closed
+
 
 # ── descriptor-pinned spec reads; this app grants no worker trust ────────────
 
@@ -110,7 +143,8 @@ def test_handoff_commits_before_dispatch_and_unwinds_on_deletion():
     assert 'status="planning"' in helper, "the release leaves the spec marked executing"
 
     claim = src.index("await _claim_execution(")
-    arm = src.index("await authorize_and_add_nudge(")
+    # The arm goes through the chat slot seam's chokepoint door.
+    arm = src.index("await slots.arm_nudge(")
     dispatch = src.index("_dispatch_turn(")
     # The claim is a single atomic compare-and-set that both refuses a duplicate
     # and records the state. It must precede the slot, the arm and the dispatch:
@@ -292,7 +326,7 @@ async def test_handoff_refuses_when_authorization_is_unavailable(tmp_path, monke
 
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append("x"))
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    _live_autonudge(monkeypatch, None)
 
     class _State:
         def get_or_create_slot(self, name, app=""):
@@ -309,10 +343,12 @@ async def test_handoff_refuses_when_authorization_is_unavailable(tmp_path, monke
     await client.start_server()
     try:
         resp = await client.post(f"{_BASE}/specs/s/handoff")
+        body = await resp.json()
     finally:
         await client.close()
 
     assert resp.status == 503, "handoff started an unauthorized run"
+    assert body.get("code") == "autonudge_unavailable", body
     assert dispatched == [], "an autonomous turn was dispatched without authorization"
     assert routes._load_index()["s"].get("status") != "executing"
 
@@ -337,23 +373,31 @@ async def test_handoff_refuses_when_authorization_raises(tmp_path, monkeypatch):
 
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append("x"))
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    _live_autonudge(monkeypatch, object())
+    raised: list[str] = []
 
     async def _boom(**_kw):
+        raised.append("authz")
         raise RuntimeError("authz backend down")
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _boom)
+    _arm_with(monkeypatch, _boom)
+    _close_by_gateway(monkeypatch)
 
     class _State:
+        """A slot registry, as the gateway's: the seam arms only on the live slot."""
+
+        def __init__(self):
+            self._slots: dict = {}
+
         def get_or_create_slot(self, name, app=""):
             class _S:
                 key = name
                 _app = app
 
-            return _S()
+            return self._slots.setdefault(name, _S())
 
         def get_slot(self, key):
-            return None
+            return self._slots.get(key)
 
     client.app["state"] = _State()
     await client.start_server()
@@ -363,6 +407,7 @@ async def test_handoff_refuses_when_authorization_raises(tmp_path, monkeypatch):
         await client.close()
 
     assert resp.status == 503
+    assert raised == ["authz"], "the refusal came before the authorization was reached"
     assert dispatched == []
 
 
@@ -388,7 +433,7 @@ async def test_pause_stops_the_in_flight_turn(tmp_path):
             return _done().__await__()
 
     class _Slot:
-        key = "spec-builder-live"
+        key = routes._slot_key("live")
         _app = "spec-builder"
         running = True
         task = _Task()
@@ -397,11 +442,15 @@ async def test_pause_stops_the_in_flight_turn(tmp_path):
         async def stop_turn(self, key, force=False):
             stopped.append(key)
 
+    # One slot object, as the gateway's registry holds: the seam stops only the
+    # slot that is live under its key.
+    slot = _Slot()
+
     class _State:
         sessions = _Sessions()
 
         def get_slot(self, key):
-            return _Slot() if key == "spec-builder-live" else None
+            return slot if key == slot.key else None
 
     assert await routes._halt_active_turn(_State(), "live") is True
     assert stopped, "cooperative stop_turn was never called"
@@ -436,21 +485,22 @@ def test_stop_handler_halts_the_running_turn():
 
 
 @pytest.mark.asyncio
-async def test_abort_cleanup_spares_a_replacement_slot():
+async def test_abort_cleanup_spares_a_replacement_slot(monkeypatch):
     """Both cleanups look the slot up BY NAME, so unwinding a refused handoff must
     not destroy the slot of a same-name spec that has replaced ours."""
+    key = routes._slot_key("x")
 
     class _Slot:
         def __init__(self, tag):
             self.tag = tag
-            self.key = "spec-builder-x"
+            self.key = key
             self._app = routes.APP_NAME
             self.running = False
             self.task = None
 
     ours = _Slot("ours")
     replacement = _Slot("replacement")
-    slots = {"spec-builder-x": replacement}
+    slots = {key: replacement}
 
     class _State:
         _slots = slots
@@ -458,13 +508,17 @@ async def test_abort_cleanup_spares_a_replacement_slot():
         def get_slot(self, key):
             return slots.get(key)
 
+    closed = _close_by_gateway(monkeypatch)
+
     # Pinned to OUR captured slot: the registry now holds a different object.
     await routes._teardown_worker_slot(_State(), "x", only_slot=ours)
-    assert "spec-builder-x" in slots, "the replacement spec's slot was destroyed"
+    assert key in slots, "the replacement spec's slot was destroyed"
+    assert closed == [], "the replacement spec's slot was closed"
 
     # Unpinned (delete's own path) still tears the live slot down.
     await routes._teardown_worker_slot(_State(), "x")
-    assert "spec-builder-x" not in slots
+    assert key not in slots
+    assert closed == [key]
 
 
 @pytest.mark.asyncio
@@ -472,18 +526,25 @@ async def test_abort_cleanup_spares_a_replacement_nudge_loop(monkeypatch):
     """Same for the autonudge loop: get_by_slot keys off the name, so an unpinned
     removal cancelled the replacement spec's execution loop."""
     removed: list[str] = []
+    key = routes._slot_key("x")
 
     class _Loop:
         id = "loop-new"
+        slot_key = key
 
     class _Svc:
         def get_by_slot(self, key):
             return _Loop()
 
+        def list_all(self):
+            return [_Loop()]
+
         async def remove(self, loop_id, *, stop_reason=""):
             removed.append(loop_id)
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    _live_autonudge(monkeypatch, _Svc())
+    # The seam's view finds loops only on this app's own live slots.
+    use_dashboard_state(_NoopState(types.SimpleNamespace(key=key, _app=routes.APP_NAME)))
 
     await routes._remove_nudge_loop("x", only_loop_id="loop-ours")
     assert removed == [], "the replacement spec's loop was cancelled"
@@ -540,7 +601,7 @@ async def test_handoff_unwinds_when_the_index_commit_raises(tmp_path, monkeypatc
             removed.append(loop_id)
 
     svc = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: svc)
+    _live_autonudge(monkeypatch, svc)
 
     async def _authz(**_kw):
         # The handoff arms through authorize_and_add_nudge, not svc.add -- reflect
@@ -548,7 +609,7 @@ async def test_handoff_unwinds_when_the_index_commit_raises(tmp_path, monkeypatc
         svc.armed = True
         return _Loop(), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authz)
+    _arm_with(monkeypatch, _authz)
 
     async def _boom(*_a, **_kw):
         raise OSError("index write failed")
@@ -637,12 +698,12 @@ async def test_failed_handoff_keeps_a_pre_existing_conversation(tmp_path, monkey
         async def remove(self, loop_id, *, stop_reason=""):
             self.armed = False
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    _live_autonudge(monkeypatch, _Svc())
 
     async def _authz(**_kw):
         return _Loop(), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authz)
+    _arm_with(monkeypatch, _authz)
 
     async def _boom(*_a, **_kw):
         raise OSError("index write failed")
@@ -725,12 +786,12 @@ async def test_second_handoff_is_refused_while_executing(tmp_path, monkeypatch):
     # The autonudge service must be available: it is checked before the claim (it
     # writes nothing), so an unavailable service would answer 503 first and the
     # duplicate refusal would never be reached.
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    _live_autonudge(monkeypatch, _Svc())
 
     async def _authz(**_kw):
         return _Loop(), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authz)
+    _arm_with(monkeypatch, _authz)
 
     for label, index, slot_running in (
         (
@@ -826,12 +887,13 @@ async def test_authorization_failure_reverts_the_recorded_execution_state(tmp_pa
         async def remove(self, loop_id, *, stop_reason=""):
             pass
 
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: _Svc())
+    _live_autonudge(monkeypatch, _Svc())
 
     async def _refuse(**_kw):
         return None, "slot is owned by another app", 403
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _refuse)
+    _arm_with(monkeypatch, _refuse)
+    closed = _close_by_gateway(monkeypatch)
 
     slot = types.SimpleNamespace(
         key=routes._slot_key("nope"),
@@ -867,6 +929,7 @@ async def test_authorization_failure_reverts_the_recorded_execution_state(tmp_pa
     entry = routes._load_index()["nope"]
     assert entry.get("status") != "executing", "the spec is left claiming to be executing"
     assert slot.key not in slots, "the worker slot was left behind"
+    assert closed == [slot.key], "the slot was not archived through the gateway's close"
 
 
 @pytest.mark.asyncio
@@ -894,6 +957,7 @@ async def test_deletion_during_authorization_removes_the_armed_loop(tmp_path, mo
 
     class _Loop:
         id = "loop-armed"
+        slot_key = captured_slot_key
 
     class _Svc:
         def __init__(self):
@@ -902,12 +966,15 @@ async def test_deletion_during_authorization_removes_the_armed_loop(tmp_path, mo
         def get_by_slot(self, key):
             return _Loop() if self.armed and key == captured_slot_key else None
 
+        def list_all(self):
+            return [_Loop()] if self.armed else []
+
         async def remove(self, loop_id, *, stop_reason=""):
             self.armed = False
             removed.append(loop_id)
 
     svc = _Svc()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: svc)
+    _live_autonudge(monkeypatch, svc)
 
     async def _authz(**_kw):
         # The spec is deleted while authorization is in flight.
@@ -915,7 +982,8 @@ async def test_deletion_during_authorization_removes_the_armed_loop(tmp_path, mo
         svc.armed = True
         return _Loop(), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authz)
+    _arm_with(monkeypatch, _authz)
+    _close_by_gateway(monkeypatch)
 
     slot = types.SimpleNamespace(
         key=routes._slot_key("gone"),
@@ -963,7 +1031,7 @@ async def test_polling_does_not_reconcile_away_the_arming_window(tmp_path, monke
     Pause for the whole run that followed. The arming marker exempts exactly that
     window, and only while it is fresh."""
     _redirect_state(monkeypatch, tmp_path)
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: None)
+    _live_autonudge(monkeypatch, None)
 
     class _Idle:
         running = False
@@ -1002,7 +1070,7 @@ def test_handoff_stamps_and_clears_the_arming_marker():
     ), "the claim no longer marks the pre-arm window"
     src = inspect.getsource(routes._handle_handoff)
     claim = src.index("await _claim_execution(")
-    arm = src.index("await authorize_and_add_nudge(")
+    arm = src.index("await slots.arm_nudge(")
     clear = src.index("exec_arming_at=0.0", arm)
     assert claim < arm < clear, "the marker does not bracket the arm"
 
@@ -1041,9 +1109,10 @@ async def test_concurrent_execute_claims_are_serialized(tmp_path, monkeypatch):
 def test_queued_dispatch_preserves_structural_directive_provenance():
     slot = _RecordingSlot()
 
-    routes._dispatch_turn(_NoopState(), slot, "automated seed")
+    # The seam queues only onto the slot that is live under its key.
+    routes._dispatch_turn(_NoopState(slot), slot, "automated seed")
     routes._dispatch_turn(
-        _NoopState(),
+        _NoopState(slot),
         slot,
         "human answer",
         directive_user_origin=True,
@@ -1096,13 +1165,15 @@ async def test_handoff_refuses_when_its_own_slot_starts_during_authorization(tmp
     spec_dir, _slot_key = _decision_spec(tmp_path, state={"phase": "tasks"})
     (Path(spec_dir) / "tasks.md").write_text("- [ ] a task\n")
     state, slot = _slot_stub()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    _live_autonudge(monkeypatch, object())
 
     async def _authorized(**_kw):
         slot.running = True
         return types.SimpleNamespace(id="loop-raced"), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    _arm_with(monkeypatch, _authorized)
+    # The release archives the slot this request opened; keep the real close out.
+    _close_by_gateway(monkeypatch)
     dispatched: list[str] = []
     monkeypatch.setattr(routes, "_dispatch_turn", lambda *a, **k: dispatched.append(a[2]))
     released: list[str] = []
@@ -1136,12 +1207,14 @@ async def test_handoff_refuses_when_its_own_slot_starts_during_the_final_repin(
     spec_dir, _slot_key = _decision_spec(tmp_path, state={"phase": "tasks"})
     (Path(spec_dir) / "tasks.md").write_text("- [ ] a task\n")
     state, slot = _slot_stub()
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
+    _live_autonudge(monkeypatch, object())
 
     async def _authorized(**_kw):
         return types.SimpleNamespace(id="loop-repin-raced"), "", 200
 
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _authorized)
+    _arm_with(monkeypatch, _authorized)
+    # The release archives the slot this request opened; keep the real close out.
+    _close_by_gateway(monkeypatch)
     real_touch = routes._touch_spec
 
     async def _touch_then_start(*args, **kwargs):
@@ -1186,7 +1259,7 @@ def test_the_busy_refusal_cannot_leak_an_armed_loop():
     src = inspect.getsource(routes._handle_handoff)
     lock = src.index("async with _turn_lock(handoff_dir_key):")
     busy = src.index("_busy_alias(", lock)
-    arm = src.index("await authorize_and_add_nudge(", lock)
+    arm = src.index("await slots.arm_nudge(", lock)
     assert busy < arm, (
         "the handoff arms its nudge loop before checking for a busy alias, so a "
         "refusal leaves a timer that dispatches the build it just denied"
@@ -1270,8 +1343,8 @@ def _record_side_effects(monkeypatch) -> list[str]:
         return _spy
 
     monkeypatch.setattr(routes, "_prepare_handoff", _sync("prepare_handoff"))
-    monkeypatch.setattr(routes, "_autonudge_instance", lambda: object())
-    monkeypatch.setattr(routes, "authorize_and_add_nudge", _async("arm"))
+    _live_autonudge(monkeypatch, object())
+    _arm_with(monkeypatch, _async("arm"))
     monkeypatch.setattr(routes, "_dispatch_turn", _sync("dispatch"))
     monkeypatch.setattr(routes, "_halt_execution", _async("halt"))
     monkeypatch.setattr(routes, "_remove_nudge_loop_for_slot", _async("remove_loop"))

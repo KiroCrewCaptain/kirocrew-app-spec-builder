@@ -4,10 +4,17 @@
 siblings import from here: the three autouse fixtures (``_pin_state_dir`` points
 the app's state files at ``tmp_path`` and clears its process globals,
 ``_quiet_sel`` stubs the SEL, ``_no_autonudge`` removes the autonudge service),
-which every test module binds; the index builders; the ``_FakeProc``, ``_Slot``
-and ``_State`` fakes; the spec-tree builder; and the mocked-request helpers
-(``_mk``, ``_body``) with the ``_no_dispatch`` and ``_armed`` fixtures and the
-handoff builders; ``_real_nudge`` is a real autonudge service holding one loop.
+which every test module binds; the index builders; the ``_Slot`` and ``_State``
+fakes; the spec-tree builder; and the mocked-request helpers (``_mk``, ``_body``)
+with the ``_no_dispatch`` and ``_armed`` fixtures and the handoff builders;
+``_real_nudge`` is a real autonudge service holding one loop.
+
+The backend reaches every slot through the bound context's ``ChatSlotSDK`` (the
+real one), which reads the gateway functions behind it when a method runs, so a
+host collaborator is stubbed at its own module: ``kiro_crew.autonudge.get_instance``
+for the live AutoNudge service, ``kiro_crew.autonudge_authz.authorize_and_add_nudge``
+for the arm chokepoint, ``kiro_crew.dashboard.chat_handlers.close_slot`` for the
+archive. ``_mk`` points the seam's AutoNudge views at the request's state.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 
+from harness import use_dashboard_state
 from tests.routes_facade import routes as r
 from tests.synthetic_credentials_helpers import github_classic
 
@@ -62,16 +70,16 @@ def _pin_state_dir(tmp_path: Path):
 def _quiet_sel():
     """A stub SEL so audits are observable and ``_audit_tool`` reports success.
 
-    Left as the real object, ``_audit_tool(critical=True)`` would do a synchronous
-    HMAC log write on every ``_git`` call; set to ``None`` it would return False
-    and make ``_git`` fail closed in every test. A stub keeps both honest.
+    Every audit row goes through the App Kit audit seam (``ctx.audit``), whose
+    writer is the host's own ``sel``: the API rows through ``record``, the git rows
+    through ``record`` and, for the pre-spawn "invoked" row, ``record_or_raise``.
+    Left as the real object, ``record_or_raise`` would do a synchronous HMAC log
+    write on every ``_git`` call; a stub keeps it observable and lets ``_git`` run.
     """
     log = mock.MagicMock()
-    # The API audits go through the App Kit audit seam (ctx.audit), whose writer
-    # is the host's own ``sel``; the git tool audit is the backend's ``sel``.
     from kiro_crew.apps import audit_sdk
 
-    with mock.patch.object(r, "sel", lambda: log), mock.patch.object(audit_sdk, "sel", lambda: log):
+    with mock.patch.object(audit_sdk, "sel", lambda: log):
         yield log
 
 
@@ -92,26 +100,6 @@ def _entry(spec_dir: Path, **over) -> dict:
     }
     base.update(over)
     return base
-
-
-class _FakeProc:
-    """The slice of ``asyncio.subprocess.Process`` that ``_git`` touches."""
-
-    def __init__(self, rc: int = 0, out: bytes = b"", err: bytes = b""):
-        self.returncode: int | None = None
-        self._rc, self._out, self._err = rc, out, err
-        self.killed = False
-
-    async def communicate(self):
-        self.returncode = self._rc
-        return self._out, self._err
-
-    def kill(self):
-        self.killed = True
-
-    async def wait(self):
-        self.returncode = -9
-        return self.returncode
 
 
 class _Slot:
@@ -147,7 +135,7 @@ class _Slot:
 
 
 class _State:
-    """A stand-in dashboard state: a slot registry plus the hooks this app calls."""
+    """A stand-in dashboard state: a slot registry plus the hooks the chat slot seam calls."""
 
     def __init__(self, **slots: _Slot):
         self._slots: dict[str, _Slot] = dict(slots)
@@ -160,10 +148,12 @@ class _State:
     def get_slot(self, key: str):
         return self._slots.get(key)
 
-    def get_or_create_slot(self, *, name: str, app: str | None = None):
+    def get_or_create_slot(self, *, name: str, app: str | None = None, model: str = ""):
         slot = self._slots.get(name)
         if slot is None:
             slot = _Slot(name, app=app)
+            if model:
+                slot.model = model
             self._slots[name] = slot
         return slot
 
@@ -175,8 +165,27 @@ class _State:
 
 
 def _no_rehydrate():
-    return mock.patch.object(
-        r, "rehydrate_slot_from_history_async", mock.AsyncMock(return_value=None)
+    """The gateway's transcript restore, answering "nothing restored"."""
+    return mock.patch(
+        "kiro_crew.dashboard.chat_persistence.rehydrate_slot_from_history_async",
+        mock.AsyncMock(return_value=None),
+    )
+
+
+def _closed_by_gateway(state: "_State", *, fail: BaseException | None = None):
+    """The gateway's slot close (``chat_handlers.close_slot``), which ``archive`` runs.
+
+    Pops the slot from *state*'s registry as the real close does, or raises *fail*
+    (a close that did not commit). The mock records each call.
+    """
+
+    async def _close(_state, slot, key):
+        if fail is not None:
+            raise fail
+        _state._slots.pop(key, None)
+
+    return mock.patch(
+        "kiro_crew.dashboard.chat_handlers.close_slot", mock.AsyncMock(side_effect=_close)
     )
 
 
@@ -220,6 +229,9 @@ def _mk(
     """A mocked aiohttp request for a handler under test."""
     full = f"{BASE}/{path}" + (f"?{query}" if query else "")
     app = {"state": state} if state is not None else {}
+    if state is not None:
+        # The seam's AutoNudge views read the gateway application's state.
+        use_dashboard_state(state)
     kwargs = {"app": app, "match_info": match or {}}
     if body is not ...:
         kwargs["payload"] = _readable_payload()
@@ -245,7 +257,7 @@ def _body(response) -> dict:
 @pytest.fixture(autouse=True)
 def _no_autonudge():
     """Default to "no autonudge service" so nothing reaches a live loop registry."""
-    with mock.patch.object(r, "_autonudge_instance", lambda: None):
+    with mock.patch("kiro_crew.autonudge.get_instance", lambda: None):
         yield
 
 
@@ -267,7 +279,7 @@ async def _real_nudge(base_dir: Path, monkeypatch: pytest.MonkeyPatch):
     try:
         loop = await svc.add(slot_key=r._slot_key("demo"), message="go", idle_secs=15)
         svc._cancel_timer(loop.id)
-        with mock.patch.object(r, "_autonudge_instance", lambda: svc):
+        with mock.patch("kiro_crew.autonudge.get_instance", lambda: svc):
             yield svc, loop
     finally:
         svc.stop()
@@ -282,14 +294,19 @@ def _no_dispatch():
 
 @pytest.fixture
 def _armed():
-    """A stub autonudge service plus a successful authorization."""
+    """A stub autonudge service plus a successful authorization.
+
+    Both at their host modules: the seam reads ``get_instance`` and
+    ``authorize_and_add_nudge`` when it arms.
+    """
     svc = mock.MagicMock()
     svc.get_by_slot.return_value = None
+    svc.list_all.return_value = []
     svc.remove = mock.AsyncMock()
     authz = mock.AsyncMock(return_value=(SimpleNamespace(id="loop-1"), None, 0))
     with (
-        mock.patch.object(r, "_autonudge_instance", lambda: svc),
-        mock.patch.object(r, "authorize_and_add_nudge", authz),
+        mock.patch("kiro_crew.autonudge.get_instance", lambda: svc),
+        mock.patch("kiro_crew.autonudge_authz.authorize_and_add_nudge", authz),
         mock.patch.object(r, "_exec_loop_active", return_value=False),
     ):
         yield SimpleNamespace(svc=svc, authz=authz)

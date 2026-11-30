@@ -151,6 +151,7 @@
           "active": "ACTIVE",
           "agent_working": "agent working",
           "an_agent_is_working": "An agent is working",
+          "archived": "Archived",
           "filter_specs": "Filter specs",
           "filter_specs_by_name": "Filter specs by name",
           "new_spec": "New spec",
@@ -217,11 +218,6 @@
         "detailOverflowMenu": {
           "more_actions": "More actions"
         }
-      }
-    },
-    "meetings": {
-      "review": {
-        "archivedSection": "Archived"
       }
     }
   },
