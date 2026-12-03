@@ -192,7 +192,7 @@ class TestRepoInfo:
         calls = {
             ("rev-parse", "--show-toplevel"): (0, "/repo", ""),
             ("rev-parse", "--abbrev-ref", "HEAD"): (0, "feature/x", ""),
-            ("rev-parse", "--verify", "--quiet", "origin/main"): (0, "sha", ""),
+            ("rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"): (0, "sha", ""),
         }
 
         async def _fake(cwd, *args):
@@ -203,7 +203,7 @@ class TestRepoInfo:
                 "is_git": True,
                 "root": "/repo",
                 "branch": "feature/x",
-                "default_base": "origin/main",
+                "default_base": "refs/remotes/origin/main",
             }
 
     @pytest.mark.asyncio
