@@ -1340,11 +1340,14 @@ function reviewFeedbackFileHeader(file) {
 * moves the spec forward. Agent-directed instruction text, never rendered --
 * localising it would change what the model is told per user locale.
 *
-* Keyed by the phase being approved, matching ``ADVANCE`` in SpecDetail.tsx.
+* Keyed by the phase being approved, matching ``ADVANCE`` in SpecDetail.tsx, plus
+* ``quick_requirements``: a Quick plan has no design phase (``_TYPE_PLAN`` in
+* backend/parsers.py), so approving its requirements leads straight to the tasks.
 */
 var ADVANCE_PROMPT = {
 	requirements: "Requirements approved — proceed to Phase 2 (Design). Keep .spec-state.json updated.",
-	design: "Design approved — proceed to Phase 3 (Tasks). Keep .spec-state.json updated."
+	design: "Design approved — proceed to Phase 3 (Tasks). Keep .spec-state.json updated.",
+	quick_requirements: "Requirements approved — this is a quick spec, so skip Design and proceed to Phase 3 (Tasks). Keep .spec-state.json updated."
 };
 // src/host/Menu.tsx
 /**
@@ -2132,6 +2135,15 @@ var ADVANCE = {
 		msg: ADVANCE_PROMPT.design
 	}
 };
+var ADVANCE_QUICK_REQUIREMENTS = {
+	labelKey: "apps.specBuilder.components.specDetail.advance_to_tasks",
+	pendingKey: "apps.specBuilder.components.specDetail.drafting_tasks",
+	target: "tasks",
+	msg: ADVANCE_PROMPT.quick_requirements
+};
+function advanceFor(specType, phase) {
+	return specType === "quick" && phase === "requirements" ? ADVANCE_QUICK_REQUIREMENTS : ADVANCE[phase];
+}
 function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 	const [tab, setTab] = useState("requirements");
 	const [expanded, setExpanded] = useState(false);
@@ -2337,7 +2349,7 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 	const advance = async () => {
 		const phase = detail?.phase;
 		if (!phase || tab !== phase) return;
-		const a = phase ? ADVANCE[phase] : void 0;
+		const a = advanceFor(detail?.spec_type, phase);
 		const hash = phase ? detail?.docs?.[phase + ".md"]?.hash : void 0;
 		if (!a || !hash) return;
 		setAdvancing(true);
@@ -2406,8 +2418,9 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 			tooltip: fname + " — " + status
 		};
 	});
-	const phaseActions = () => /* @__PURE__ */ jsxs(Fragment, { children: [!executing && detail?.phase && ADVANCE[detail.phase] && (() => {
-		const a = ADVANCE[detail.phase];
+	const phaseActions = () => /* @__PURE__ */ jsxs(Fragment, { children: [!executing && detail?.phase && (() => {
+		const a = advanceFor(detail.spec_type, detail.phase);
+		if (!a) return null;
 		const waiting = approved === detail.phase;
 		const hasReviewHash = !!detail.docs?.[detail.phase + ".md"]?.hash;
 		const reviewingPhase = tab === detail.phase;

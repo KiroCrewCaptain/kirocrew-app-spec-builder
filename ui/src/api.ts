@@ -105,6 +105,8 @@ export interface SpecDetail {
    *  gone and no slot of this app's is live or restorable under the key): the page
    *  then mounts no chat on it. The key stays, as the identity Delete sends back. */
   chat_slot_owned?: boolean
+  /** feature, bug or quick; a Quick plan has no design phase. */
+  spec_type?: string
   /** The spec's directory as the backend rendered it. Sent back with every
    *  mutation as a client-captured identity, so a stale tab cannot drive a
    *  same-name spec that was deleted and recreated elsewhere. */

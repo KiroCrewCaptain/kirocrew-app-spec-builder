@@ -68,7 +68,9 @@ type DocTabId = (typeof DOC_TABS)[number]['id']
 // the agent and lives in prompts.ts, deliberately untranslated. ``target`` is the
 // document the agent will write next: approving switches to it, so the drafting
 // skeleton is what the user sees instead of the document they just approved.
-const ADVANCE: Record<string, { labelKey: string; pendingKey: string; target: DocTabId; msg: string }> = {
+interface Advance { labelKey: string; pendingKey: string; target: DocTabId; msg: string }
+
+const ADVANCE: Record<string, Advance> = {
   requirements: {
     labelKey: 'apps.specBuilder.components.specDetail.advance_to_design',
     pendingKey: 'apps.specBuilder.components.specDetail.drafting_design',
@@ -81,6 +83,18 @@ const ADVANCE: Record<string, { labelKey: string; pendingKey: string; target: Do
     target: 'tasks',
     msg: ADVANCE_PROMPT.design,
   },
+}
+
+// A Quick plan has no design phase: its requirements lead straight to the tasks.
+const ADVANCE_QUICK_REQUIREMENTS: Advance = {
+  labelKey: 'apps.specBuilder.components.specDetail.advance_to_tasks',
+  pendingKey: 'apps.specBuilder.components.specDetail.drafting_tasks',
+  target: 'tasks',
+  msg: ADVANCE_PROMPT.quick_requirements,
+}
+
+function advanceFor(specType: string | undefined, phase: string): Advance | undefined {
+  return specType === 'quick' && phase === 'requirements' ? ADVANCE_QUICK_REQUIREMENTS : ADVANCE[phase]
 }
 
 export interface SpecDetailProps {
@@ -384,7 +398,7 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
     // A reload can restore a later phase while this local tab starts on
     // requirements, so both the control and this handler must reject that gap.
     if (!phase || tab !== phase) return
-    const a = phase ? ADVANCE[phase] : undefined
+    const a = advanceFor(detail?.spec_type, phase)
     const hash = phase ? detail?.docs?.[phase + '.md']?.hash : undefined
     if (!a || !hash) return
     setAdvancing(true)
@@ -456,9 +470,10 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
   // way to approve, build, or pause it.
   const phaseActions = () => (
     <>
-      {!executing && detail?.phase && ADVANCE[detail.phase] && (
+      {!executing && detail?.phase && (
         (() => {
-          const a = ADVANCE[detail.phase]
+          const a = advanceFor(detail.spec_type, detail.phase)
+          if (!a) return null
           const waiting = approved === detail.phase
           const hasReviewHash = !!detail.docs?.[detail.phase + '.md']?.hash
           const reviewingPhase = tab === detail.phase
