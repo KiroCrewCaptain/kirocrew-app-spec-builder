@@ -171,6 +171,9 @@ def test_handoff_commits_before_dispatch_and_unwinds_on_deletion():
         "- [x] done\n- [X] also done\n",
         "- [ x] not an empty box\n",
         "-[ ] no space after the marker\n",
+        "- [--] two marks in one box\n",
+        "- [ -] a blank before the mark\n",
+        "```\n- [-] an IDE mark shown as example code\n- [~] another\n```\n",
     ],
 )
 def test_open_task_predicate_rejects_a_plan_with_nothing_to_do(body):
@@ -192,6 +195,8 @@ def test_open_task_predicate_rejects_a_plan_with_nothing_to_do(body):
         "  - [ ] indented under a heading",
         "\t- [ ] tab-indented",
         "- [x] done first\n- [ ] then this one is open\n",
+        "- [-] in progress in the Kiro IDE",
+        "- [~] queued in the Kiro IDE",
     ],
 )
 def test_open_task_predicate_accepts_the_marker_styles_a_model_writes(body):
