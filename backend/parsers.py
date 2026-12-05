@@ -212,7 +212,8 @@ def _owns_slot_key(name: str, key: str) -> bool:
 _PHASE_FILES = [("tasks", "tasks.md"), ("design", "design.md"), ("requirements", "requirements.md")]
 
 #: ONE task line in ``tasks.md``: a bullet or ordered marker, then a checkbox,
-#: then the task text. Group 1 is the box body (empty/blank = open, ``x``/``X`` =
+#: then the task text. Group 1 is the box body (empty/blank, ``-`` or ``~`` = open,
+#: the last two being the Kiro IDE's in-progress and queued marks; ``x``/``X`` =
 #: done) and group 2 is the text. Accepts the ``-``/``*``/``+`` and ``1.``/``1)``
 #: markers Markdown allows, and a bare ``[]`` alongside ``[ ]``, because the list
 #: is model-written and its marker style varies between runs.
@@ -223,7 +224,7 @@ _PHASE_FILES = [("tasks", "tasks.md"), ("design", "design.md"), ("requirements",
 #: regexes would let the gate and the list disagree about what a task even is,
 #: and the per-task run would then target a line the gate never counted.
 _TASK_LINE_RE = re.compile(
-    r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[([ \t]?|[xX])\][ \t]*(.*)$", re.MULTILINE
+    r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[([ \t]?|[xX]|[-~])\][ \t]*(.*)$", re.MULTILINE
 )
 
 #: Documents the user may edit through the app. The spec directory also holds
