@@ -12,7 +12,7 @@
  */
 
 import { vi } from 'vitest'
-import { createElement } from 'react'
+import { createElement, useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { AppApi, ChatLaunchOptions, DateOptions, NumberOptions } from '@kirocrew/app-sdk'
 
@@ -85,25 +85,31 @@ export function useChatLauncher(): { openChat: (opts?: ChatLaunchOptions) => voi
   return { openChat: stubOpenChat }
 }
 
+/** The host's guard: a composition latch that outlives `compositionend` by
+ *  50 ms (WebKit sends the committing Enter after it), plus the native flags.
+ *  Only Enter is guarded; Escape, focus and blur reset the latch. Unlike the
+ *  host, a Hangul commit still opens the 50 ms window. */
 export function useImeGuard() {
+  const latch = useRef<{ on: boolean; timer?: ReturnType<typeof setTimeout> }>({ on: false })
+  const reset = () => { clearTimeout(latch.current.timer); latch.current.on = false }
+  const composing = (e: KeyboardEvent<HTMLElement>) =>
+    latch.current.on || e.nativeEvent.isComposing || e.keyCode === 229
+  const claimEnter = (e: KeyboardEvent<HTMLElement>) => {
+    if (!e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault()
+    return !composing(e)
+  }
   return {
     bindComposition: () => ({}),
-    claimEnter: (e: KeyboardEvent<HTMLElement>) => {
-      if (e.nativeEvent.isComposing) return false
-      e.preventDefault()
-      return true
-    },
+    claimEnter,
     bindEnter: ({ onEnter, onEscape, onBlur }: { onEnter?: () => void; onEscape?: () => void; onBlur?: () => void }) => ({
+      onCompositionStart: () => { clearTimeout(latch.current.timer); latch.current.on = true },
+      onCompositionEnd: () => { latch.current.timer = setTimeout(reset, 50) },
       onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-        if (e.nativeEvent.isComposing) return
-        if (e.key === 'Enter') {
-          e.preventDefault()
-          onEnter?.()
-        } else if (e.key === 'Escape') {
-          onEscape?.()
-        }
+        if (e.key === 'Enter' && claimEnter(e)) onEnter?.()
+        if (e.key === 'Escape') { reset(); onEscape?.() }
       },
-      onBlur: () => onBlur?.(),
+      onFocus: reset,
+      onBlur: () => { reset(); onBlur?.() },
     }),
   }
 }
