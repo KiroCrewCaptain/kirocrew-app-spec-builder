@@ -321,7 +321,7 @@ async def _handle_list(request: web.Request) -> web.Response:
                 "archived": meta.get("archived") is True,
                 # Reconciled, not raw: a capped nudge loop that ran out of cycles
                 # leaves "executing" in the index forever (see _effective_status).
-                "status": await _effective_status(name, meta, slot),
+                "status": await _effective_status(name, meta, slot, request.app.get("state")),
                 "phase": phases.get(name, "new"),
                 # Why the indexed worktree/branch no longer matches ("" when intact).
                 # Without it a spec whose worktree was removed read as a new spec.

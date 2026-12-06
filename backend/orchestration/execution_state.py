@@ -30,7 +30,14 @@ from ..repository import (
     _unindexed_observed_slot_keys,
 )
 from ..repository_sentinel import _write_stop_sentinel_for_spec
-from ..runtime import _UNPINNED, _halt_active_turn, _live_slot, _slots, _teardown_worker_slot
+from ..runtime import (
+    _UNPINNED,
+    _ensure_worker_slot,
+    _halt_active_turn,
+    _live_slot,
+    _slots,
+    _teardown_worker_slot,
+)
 
 logger = logging.getLogger("kirocrew.app.spec-builder")
 
@@ -366,7 +373,7 @@ async def _claim_execution(
 _ARMING_GRACE_SECS = 60.0
 
 
-async def _effective_status(name: str, meta: dict, slot: Any) -> str:
+async def _effective_status(name: str, meta: dict, slot: Any, state: Any = None) -> str:
     """The spec's status, reconciled against the live nudge loop.
 
     Without this, an execution that reached the cycle cap left ``executing``
@@ -374,10 +381,17 @@ async def _effective_status(name: str, meta: dict, slot: Any) -> str:
     had already finished, and there was no way back to planning short of a
     restart. Reconciles ONCE and persists, identity-pinned so a recreated spec is
     not stamped by a stale request.
+
+    Pass *state* when *slot* may be cold. After a gateway restart every chat slot is
+    cold, and the chat slot seam lists only the loops on live slots, so a build whose
+    durable loop is still armed would read as finished and be settled to ``planning``
+    while it keeps working. The slot is restored first, as the detail read does.
     """
     status = _known_status(meta.get("status"))
     if status != "executing":
         return status
+    if slot is None and state is not None:
+        slot = await _ensure_worker_slot(state, name, meta, scope=False)
     spec_dir = _decision_key(str(meta.get("spec_dir", "")))
     slot_keys = {
         str(meta.get("slot_key", "")),

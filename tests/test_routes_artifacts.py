@@ -555,7 +555,7 @@ async def test_concurrent_task_runs_dispatch_only_once(tmp_path, monkeypatch):
     assert len(sent) == 1
 
 
-async def _always_executing(name, meta, slot):
+async def _always_executing(name, meta, slot, state=None):
     return "executing"
 
 
