@@ -26,10 +26,15 @@ export function reviewFeedbackFileHeader(file: string): string {
  * moves the spec forward. Agent-directed instruction text, never rendered --
  * localising it would change what the model is told per user locale.
  *
- * Keyed by the phase being approved, matching ``ADVANCE`` in SpecDetail.tsx.
+ * Keyed by the phase being approved, matching ``ADVANCE`` in SpecDetail.tsx, plus
+ * ``quick_requirements``: a Quick plan has no design phase (``_TYPE_PLAN`` in
+ * backend/parsers.py), so approving its requirements leads straight to the tasks.
  */
 export const ADVANCE_PROMPT: Record<string, string> = {
   requirements:
     'Requirements approved — proceed to Phase 2 (Design). Keep .spec-state.json updated.',
   design: 'Design approved — proceed to Phase 3 (Tasks). Keep .spec-state.json updated.',
+  quick_requirements:
+    'Requirements approved — this is a quick spec, so skip Design and proceed to'
+    + ' Phase 3 (Tasks). Keep .spec-state.json updated.',
 }
