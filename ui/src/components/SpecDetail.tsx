@@ -27,7 +27,7 @@ import { useIsMobile } from '../host/useIsMobile'
 import { usePointerDrag } from '../host/usePointerDrag'
 import ResizeHandle from '../host/ResizeHandle'
 import ChatColumn from './ChatColumn'
-import type { ChatEmbedSendMeta } from '@kirocrew/app-sdk'
+import { useImeGuard, type ChatEmbedSendMeta } from '@kirocrew/app-sdk'
 import DocView, { type Selection as DocSelection } from './DocView'
 import { DOC_CSS } from '../inlineStyles'
 import {
@@ -126,6 +126,7 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
   // The document is still reachable — the same fullscreen review overlay, opened
   // from the chat header instead of from the hidden column's own header.
   const isMobile = useIsMobile()
+  const ime = useImeGuard()
 
   // React Query rather than useState + setInterval, for the same reason the
   // specs list uses it: two overlapping manual polls could resolve OUT OF ORDER,
@@ -738,10 +739,7 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
               autoFocus
               value={titleDraft}
               onChange={(e) => setTitleDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitTitle()
-                if (e.key === 'Escape') setTitleDraft(null)
-              }}
+              {...ime.bindEnter({ onEnter: commitTitle, onEscape: () => setTitleDraft(null) })}
               maxLength={120}
               placeholder={name}
               aria-label={i18nT('apps.specBuilder.components.specDetail.spec_label')}
@@ -771,10 +769,7 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
               autoFocus
               value={dupDraft}
               onChange={(e) => setDupDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitDuplicate()
-                if (e.key === 'Escape') setDupDraft(null)
-              }}
+              {...ime.bindEnter({ onEnter: commitDuplicate, onEscape: () => setDupDraft(null) })}
               maxLength={64}
               placeholder={i18nT('apps.specBuilder.components.specDetail.name_for_the_copy')}
               aria-label={i18nT('apps.specBuilder.components.specDetail.name_for_the_copy')}

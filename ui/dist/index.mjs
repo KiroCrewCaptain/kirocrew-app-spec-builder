@@ -2161,6 +2161,7 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 		setDraft: setDocDraft
 	};
 	const isMobile = useIsMobile();
+	const ime = useImeGuard();
 	const specId = () => ({
 		spec_dir: detail?.spec_dir,
 		slot_key: detail?.slot_key
@@ -2629,10 +2630,10 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 							autoFocus: true,
 							value: titleDraft,
 							onChange: (e) => setTitleDraft(e.target.value),
-							onKeyDown: (e) => {
-								if (e.key === "Enter") commitTitle();
-								if (e.key === "Escape") setTitleDraft(null);
-							},
+							...ime.bindEnter({
+								onEnter: commitTitle,
+								onEscape: () => setTitleDraft(null)
+							}),
 							maxLength: 120,
 							placeholder: name,
 							"aria-label": i18nT("apps.specBuilder.components.specDetail.spec_label"),
@@ -2658,10 +2659,10 @@ function SpecDetail({ name, setErr, onDeleted, onDuplicated }) {
 							autoFocus: true,
 							value: dupDraft,
 							onChange: (e) => setDupDraft(e.target.value),
-							onKeyDown: (e) => {
-								if (e.key === "Enter") commitDuplicate();
-								if (e.key === "Escape") setDupDraft(null);
-							},
+							...ime.bindEnter({
+								onEnter: commitDuplicate,
+								onEscape: () => setDupDraft(null)
+							}),
 							maxLength: 64,
 							placeholder: i18nT("apps.specBuilder.components.specDetail.name_for_the_copy"),
 							"aria-label": i18nT("apps.specBuilder.components.specDetail.name_for_the_copy"),
