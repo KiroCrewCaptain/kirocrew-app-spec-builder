@@ -156,7 +156,7 @@ async def _handle_run_task(request: web.Request) -> web.Response:
     # An autonudge loop already working the whole list would collide with a
     # single-task turn: both write the same files and both check boxes off.
     if (
-        await _effective_status(name, fresh, _live_slot(state, _slot_key(name)))
+        await _effective_status(name, fresh, _live_slot(state, _slot_key(name)), state)
         == "executing"
     ):
         return web.json_response(
@@ -369,7 +369,7 @@ async def _handle_archive(request: web.Request) -> web.Response:
     state = request.app.get("state")
     if (
         archived
-        and await _effective_status(name, fresh, _live_slot(state, _slot_key(name)))
+        and await _effective_status(name, fresh, _live_slot(state, _slot_key(name)), state)
         == "executing"
     ):
         # Archiving a running spec would hide a loop that keeps editing files, so
