@@ -832,3 +832,117 @@ async def test_app_tokens_cannot_mint_human_spec_messages(body, tmp_path, monkey
 
     assert response.status == 403
     assert payload["code"] == "interactive_user_required"
+
+
+# ── per-criterion evidence ────────────────────────────────────────────────────
+
+_EVIDENCE_REQS = (
+    "### Requirement 1: Reminder\n\n#### Acceptance Criteria\n\n"
+    "1. WHEN a hold nears expiry THE SYSTEM SHALL email the member.\n"
+    "2. IF there is no email THEN THE SYSTEM SHALL skip it.\n"
+)
+_EVIDENCE_TASKS = "- [x] add the job\n  - _Requirements: 1.1_\n- [ ] skip no-email _Requirements: 1.2_\n"
+
+
+@pytest.mark.asyncio
+async def test_detail_serves_per_criterion_evidence(tmp_path, monkeypatch):
+    client = _make_client(monkeypatch, tmp_path)
+    spec_dir, _ = _seed_spec(
+        tmp_path, files={"requirements.md": _EVIDENCE_REQS, "tasks.md": _EVIDENCE_TASKS}
+    )
+    (spec_dir / ".spec-evidence.json").write_text(
+        json.dumps(
+            {
+                "criteria": {
+                    "1.1": {
+                        "criterion": "WHEN a hold nears expiry THE SYSTEM SHALL email the member.",
+                        "tests": [{"file": "t.py", "name": "test_job [req 1.1]", "status": "pass"}],
+                        "validation": {"verdict": "pass", "reason": "the job emails once"},
+                    }
+                }
+            }
+        )
+    )
+    state, _ = _state_for("live")
+    client.app["state"] = state
+    await client.start_server()
+    try:
+        detail = await (await client.get(f"{_BASE}/specs/live")).json()
+    finally:
+        await client.close()
+    rows = {r["id"]: r for r in detail["evidence"]["criteria"]}
+    assert rows["1.1"]["status"] == "verified"
+    assert rows["1.2"]["status"] == "todo"
+    assert rows["1.2"]["execution"]["tasks"][0]["text"] == "skip no-email"
+    assert detail["evidence"]["summary"] == {"total": 2, "verified": 1, "todo": 1}
+
+
+@pytest.mark.asyncio
+async def test_evidence_pass_dispatches_one_turn(tmp_path, monkeypatch):
+    client = _make_client(monkeypatch, tmp_path)
+    spec_dir, working_dir = _seed_spec(
+        tmp_path, files={"requirements.md": _EVIDENCE_REQS, "tasks.md": _EVIDENCE_TASKS}
+    )
+    state, _ = _state_for("live")
+    sent: list[str] = []
+    monkeypatch.setattr(routes, "_dispatch_turn", lambda st, slot, msg: sent.append(msg))
+    monkeypatch.setenv("SPEC_BUILDER_TEST_GEN", "kiro-test-gen")
+    client.app["state"] = state
+    await client.start_server()
+    try:
+        bad = await client.post(
+            f"{_BASE}/specs/live/evidence", json={**_spec_identity(), "criteria": ["x"]}
+        )
+        resp = await client.post(
+            f"{_BASE}/specs/live/evidence", json={**_spec_identity(), "criteria": ["1.2"]}
+        )
+        body = await resp.json()
+    finally:
+        await client.close()
+    assert bad.status == 400
+    assert resp.status == 200, body
+    assert body["test_gen"] is True
+    assert len(sent) == 1
+    assert "Only these criteria: 1.2." in sent[0]
+    assert f"kiro-test-gen coverage {working_dir} --json" in sent[0]
+    assert str(spec_dir / ".spec-evidence.json") in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_evidence_pass_refuses_without_criteria(tmp_path, monkeypatch):
+    client = _make_client(monkeypatch, tmp_path)
+    _seed_spec(tmp_path, files={"requirements.md": "# Goal\n\nNothing testable.\n"})
+    state, _ = _state_for("live")
+    sent: list[str] = []
+    monkeypatch.setattr(routes, "_dispatch_turn", lambda st, slot, msg: sent.append(msg))
+    client.app["state"] = state
+    await client.start_server()
+    try:
+        resp = await client.post(f"{_BASE}/specs/live/evidence", json=_spec_identity())
+        body = await resp.json()
+    finally:
+        await client.close()
+    assert resp.status == 409 and body["code"] == "no_criteria"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_task_run_asks_for_evidence_on_its_criteria(tmp_path, monkeypatch):
+    client = _make_client(monkeypatch, tmp_path)
+    _seed_spec(tmp_path, files={"requirements.md": _EVIDENCE_REQS, "tasks.md": _EVIDENCE_TASKS})
+    state, _ = _state_for("live")
+    sent: list[str] = []
+    monkeypatch.setattr(routes, "_dispatch_turn", lambda st, slot, msg: sent.append(msg))
+    client.app["state"] = state
+    await client.start_server()
+    try:
+        detail = await (await client.get(f"{_BASE}/specs/live")).json()
+        target = detail["tasks"][1]
+        resp = await client.post(
+            f"{_BASE}/specs/live/task",
+            json={**_spec_identity(), "index": target["index"], "hash": target["hash"]},
+        )
+    finally:
+        await client.close()
+    assert resp.status == 200
+    assert "record evidence for criteria 1.2" in sent[0]

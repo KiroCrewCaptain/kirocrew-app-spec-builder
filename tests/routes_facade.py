@@ -8,6 +8,7 @@ from types import ModuleType
 from backend import (
     _host,
     decisions,
+    evidence,
     handlers,
     orchestration,
     parsers,
@@ -37,6 +38,7 @@ from backend.orchestration import (
 
 BACKEND_MODULES: tuple[ModuleType, ...] = (
     parsers,
+    evidence,
     repository,
     repository_discovery,
     repository_duplicate,

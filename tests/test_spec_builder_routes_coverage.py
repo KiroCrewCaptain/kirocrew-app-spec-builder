@@ -657,6 +657,13 @@ class TestCollectSpecDocuments:
             "tasks": [],
             "task_progress": {"done": 0, "total": 0},
             "decision_recovery_pending": False,
+            "evidence": {
+                "criteria": [],
+                "summary": {"total": 0},
+                "coverage": None,
+                "unknown_refs": [],
+                "untraced_tasks": [],
+            },
         }
 
     def test_documents_are_redacted_on_their_way_out(self, tmp_path):

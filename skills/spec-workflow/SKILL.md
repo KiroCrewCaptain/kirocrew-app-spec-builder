@@ -126,3 +126,35 @@ this same session and arms a bounded autonomous loop. At that point:
   relevant build/tests), and continue to the next task.
 - Stop when all tasks are checked or you hit a blocker the user must resolve; summarize
   what was done and what remains.
+
+## Evidence (`.spec-evidence.json`)
+
+Each acceptance criterion has an id `N.M` (criterion M under requirement N, in
+document order). Tasks link to criteria through `_Requirements: N.M_`, and the app
+derives each criterion's execution state from those refs and the checkboxes.
+
+When the app asks for an evidence pass, or a single task finishes, record the
+tests and a validation verdict for the affected criteria in
+`<SPEC_DIR>/.spec-evidence.json`, merging with what is there:
+
+```json
+{
+  "criteria": {
+    "1.1": {
+      "criterion": "<the criterion text, copied exactly>",
+      "tests": [{"file": "tests/test_x.py", "name": "test_y [req 1.1]", "status": "pass", "generated": true}],
+      "validation": {"verdict": "pass", "reason": "<one sentence>"},
+      "commit": "<short sha>",
+      "at": "<ISO time>"
+    }
+  },
+  "coverage": {"before": 42.4, "after": 88.0, "verdict": "good"}
+}
+```
+
+- Tag every test you add with `[req N.M]` so it traces back to its criterion.
+- Use the test generation tool (`kiro-test-gen coverage|plan|review`) when the
+  app names it; `coverage` comes from its review.
+- `verdict` is `pass`, `partial` or `fail`. A criterion tests cannot check gets a
+  verdict only. The app marks an entry stale when the criterion text changes.
+- Like `.spec-state.json`, this file is plumbing: never mention it as a deliverable.
