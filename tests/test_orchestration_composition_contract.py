@@ -46,6 +46,7 @@ _LAYERS: dict[str, int] = {
     # The host shim imports nothing of the app: every layer may use it.
     "_host": -1,
     "parsers": 0,
+    "evidence": 0,
     "repository": 1,
     "repository_discovery": 1,
     "repository_duplicate": 1,
@@ -199,7 +200,7 @@ def test_every_route_handler_resolves_to_one_canonical_owner():
         if isinstance(node, ast.ImportFrom) and node.module == "handlers"
         for alias in node.names
     ]
-    assert len(entry_points) == 18, entry_points
+    assert len(entry_points) == 19, entry_points
     for name in entry_points:
         entry = getattr(handlers, name)
         owner = sys.modules[entry.__module__]

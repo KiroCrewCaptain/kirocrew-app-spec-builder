@@ -4,13 +4,14 @@
 // comment (with file attribution) into the parent's tray — nothing is sent to
 // the agent until "Send all to agent".
 import { useEffect, useRef, useState } from 'react'
-import { MessageSquare, Plus, X, FileText, ListChecks } from 'lucide-react'
+import { MessageSquare, Plus, X, FileText, ListChecks, FlaskConical } from 'lucide-react'
 import { MarkdownRenderer } from '@kirocrew/app-sdk/ui'
 import { Input } from '@kirocrew/app-sdk/ui'
 import type { SpecDetail, SpecTask } from '../api'
 import { ACCENT, SEL_BG, Btn } from './shared'
 import { DocSkeleton } from './Shimmer'
 import TaskList from './TaskList'
+import EvidenceList from './EvidenceList'
 
 import { i18nT } from '../i18n'
 import { useImeGuard } from '@kirocrew/app-sdk'
@@ -59,6 +60,9 @@ export interface DocViewProps {
   /** Dispatch a single task. Absent = the run controls are not offered. */
   runTask?: (task: SpecTask) => void
   pendingTaskIndex?: number | null
+  /** Run an evidence pass. Absent = the evidence view is not offered. */
+  collectEvidence?: (criteria?: string[]) => void
+  collectingEvidence?: boolean
 }
 
 export default function DocView({
@@ -69,6 +73,8 @@ export default function DocView({
   composer,
   runTask,
   pendingTaskIndex = null,
+  collectEvidence,
+  collectingEvidence = false,
 }: DocViewProps) {
   const ime = useImeGuard()
   const fname = tab + '.md'
@@ -76,6 +82,7 @@ export default function DocView({
   const boxRef = useRef<HTMLDivElement>(null)
   const { sel, setSel, note, setNote, draft, setDraft } = composer
   const [taskDocument, setTaskDocument] = useState(false)
+  const [reqDocument, setReqDocument] = useState(false)
 
   const onSelectionSettled = () => {
     const s = window.getSelection()
@@ -116,6 +123,8 @@ export default function DocView({
 
   const hasTaskControls = tab === 'tasks' && !!runTask && !!detail?.tasks?.length
   const showTasks = hasTaskControls && !taskDocument
+  const hasEvidence = tab === 'requirements' && !!collectEvidence && !!detail?.evidence?.criteria.length
+  const showEvidence = hasEvidence && !reqDocument
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
@@ -133,8 +142,29 @@ export default function DocView({
           />
         </div>
       )}
+      {hasEvidence && (
+        <div className="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border">
+          <Btn
+            primary={!reqDocument}
+            onClick={() => setReqDocument(false)}
+            label={<><FlaskConical className="lucide-inline" /> {i18nT('apps.specBuilder.components.evidence.evidence')}</>}
+          />
+          <Btn
+            primary={reqDocument}
+            onClick={() => setReqDocument(true)}
+            label={<><FileText className="lucide-inline" /> {i18nT('apps.specBuilder.components.evidence.document')}</>}
+          />
+        </div>
+      )}
       <div ref={boxRef} className="flex-1 min-h-0 overflow-y-auto text-[13px] relative">
-        {showTasks ? (
+        {showEvidence ? (
+          <EvidenceList
+            evidence={detail?.evidence}
+            busy={running || detail?.status === 'executing'}
+            collecting={collectingEvidence}
+            onCollect={(ids) => collectEvidence?.(ids)}
+          />
+        ) : showTasks ? (
           <TaskList
             tasks={detail?.tasks ?? []}
             progress={detail?.task_progress}

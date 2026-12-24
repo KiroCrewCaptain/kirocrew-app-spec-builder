@@ -92,6 +92,39 @@ export interface SpecContextStats {
   worktree_branch?: string
 }
 
+/** One acceptance criterion with the evidence behind it. */
+export interface CriterionEvidence {
+  /** `N.M`: criterion M of requirement N. */
+  id: string
+  requirement: string
+  requirement_title?: string
+  text: string
+  /** Derived from tasks.md refs (`_Requirements: 1.2_`) and checkboxes. */
+  execution: {
+    status: 'unplanned' | 'todo' | 'partial' | 'done'
+    done: number
+    total: number
+    tasks: { index: number; text: string; done: boolean }[]
+  }
+  tests: { file: string; name: string; status: 'pass' | 'fail' | 'unknown'; generated?: boolean }[]
+  validation: { verdict: 'pass' | 'partial' | 'fail'; reason: string } | null
+  commit?: string
+  at?: string
+  /** The criterion text changed after this evidence was recorded. */
+  stale: boolean
+  status: 'verified' | 'failing' | 'stale' | 'in_progress' | 'todo' | 'unplanned'
+}
+
+export interface SpecEvidence {
+  criteria: CriterionEvidence[]
+  summary: { total: number } & Partial<Record<CriterionEvidence['status'], number>>
+  coverage: { before: number | null; after: number | null; verdict: string } | null
+  /** Ids tasks.md references that requirements.md does not define. */
+  unknown_refs: string[]
+  /** Tasks that reference no requirement. */
+  untraced_tasks: { index: number; text: string }[]
+}
+
 /** Full single-spec payload (GET /specs/{name}). */
 export interface SpecDetail {
   name: string
@@ -119,6 +152,8 @@ export interface SpecDetail {
    *  stays the source of truth — there is no separate task store. */
   tasks?: SpecTask[]
   task_progress?: { done: number; total: number }
+  /** Per-criterion evidence: tasks, tests and the validation verdict. */
+  evidence?: SpecEvidence
   /** Recorded human approvals, keyed by phase ('requirements' | 'design'). */
   approvals?: Record<string, SpecApproval>
   title?: string
@@ -368,6 +403,13 @@ export const specApi = {
     req<{ ok: boolean }>('/specs/' + enc(name) + '/task', {
       method: 'POST',
       body: JSON.stringify({ index, hash, ...identity(id) }),
+    }),
+  /** One agent turn that runs the test generation tool and a validation check per
+   *  criterion, writing `.spec-evidence.json`. `criteria` limits it to those ids. */
+  collectEvidence: (name: string, criteria?: string[], id?: SpecIdentity) =>
+    req<{ ok: boolean; test_gen: boolean }>('/specs/' + enc(name) + '/evidence', {
+      method: 'POST',
+      body: JSON.stringify({ ...(criteria ? { criteria } : {}), ...identity(id) }),
     }),
   /** Set the display label. '' clears it and the UI falls back to the name. */
   setTitle: (name: string, title: string, id?: SpecIdentity) =>

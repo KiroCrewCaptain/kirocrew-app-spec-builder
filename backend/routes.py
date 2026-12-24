@@ -13,6 +13,7 @@ from .handlers import (  # noqa: F401 - looked up by name at call time (_route)
     _handle_approve,
     _handle_archive,
     _handle_browse,
+    _handle_collect_evidence,
     _handle_create,
     _handle_delete,
     _handle_duplicate,
@@ -57,6 +58,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     # label / archive / duplicate lifecycle.
     ("POST", "/specs/{name}/approve", "_handle_approve"),
     ("POST", "/specs/{name}/task", "_handle_run_task"),
+    ("POST", "/specs/{name}/evidence", "_handle_collect_evidence"),
     ("POST", "/specs/{name}/title", "_handle_title"),
     ("POST", "/specs/{name}/archive", "_handle_archive"),
     ("POST", "/specs/{name}/duplicate", "_handle_duplicate"),
