@@ -647,27 +647,31 @@ def _seed_prompt(
     ``bridges.register_app``, so the manifest's ``spec-workflow`` skill is not on
     the agent's skill path. The prompt therefore carries the workflow and the
     selected type's deliverables itself.
+
+    Every prompt here puts its paths in code spans. The chat renders a prompt as
+    markdown, where the backslash before ``.kiro`` in a Windows path escapes the
+    dot and disappears: ``C:\\my-project\\.kiro`` would read ``C:\\my-project.kiro``.
     """
     desc = (
         f"\n\nThe user's initial description:\n{description.strip()}" if description.strip() else ""
     )
     files = _TYPE_PLAN.get(spec_type, _TYPE_PLAN["feature"])
     guidance = _TYPE_GUIDANCE.get(spec_type, _TYPE_GUIDANCE["feature"])
-    paths = "\n".join(f"  - {spec_dir / f}" for f in files)
+    paths = "\n".join(f"  - `{spec_dir / f}`" for f in files)
     return (
         f"You are the Kiro Spec agent for spec **{name}** (type: **{spec_type}**).\n\n"
         f"{guidance}\n\n"
         f"Write ONLY to these EXACT absolute paths (never invent another location):\n"
         f"{paths}\n"
-        f"WORKING_DIR (the codebase this spec is for): {working_dir}\n\n"
+        f"WORKING_DIR (the codebase this spec is for): `{working_dir}`\n\n"
         f"How to work:\n"
         f"- ONE phase at a time. After writing a file, STOP and ask the user to review; do "
         f"not start the next phase until they approve.\n"
         f"- Ask focused clarifying questions in chat (1-3 at a time, with your recommended "
         f"answer) only when the answer would materially change the output. Never ask what "
-        f"you can find by reading {working_dir} yourself.\n"
+        f"you can find by reading `{working_dir}` yourself.\n"
         f"- Keep every document self-contained and concrete: no placeholders, no TODOs.\n\n"
-        f"Also maintain {spec_dir / '.spec-state.json'} -- the app renders it as UI, so it "
+        f"Also maintain `{spec_dir / '.spec-state.json'}` -- the app renders it as UI, so it "
         f"is plumbing: never mention it in chat and never list it as a deliverable. Shape:\n"
         f'  {{"decisions": [{{"id": "<stable-id>", "title": "<question>", '
         f'"options": ["A", "B"], "recommended": "A", "answer": null}}], '
@@ -697,7 +701,7 @@ def _task_prompt(
     """
     return (
         f"SINGLE TASK from spec '{name}'. Work ONLY on this one task from "
-        f"{spec_dir / 'tasks.md'}, operating inside {working_dir} (your shell already "
+        f"`{spec_dir / 'tasks.md'}`, operating inside `{working_dir}` (your shell already "
         f"starts there — no cd needed). This is checklist item {task_index + 1}, "
         f"counting non-empty checklist items from top to bottom and skipping "
         f"any inside fenced code blocks:\n\n{task_text}\n\n"
@@ -718,7 +722,7 @@ def _duplicate_prompt(name: str, source: str, spec_dir: Path) -> str:
     """
     return (
         f"Spec '{name}' is a copy of '{source}'. Its documents are already written "
-        f"at {spec_dir} — read them before doing anything else. Do NOT rewrite or "
+        f"at `{spec_dir}` — read them before doing anything else. Do NOT rewrite or "
         f"regenerate them; wait for me to say what should change in this copy."
     )
 
