@@ -325,6 +325,13 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
     onError: (e) => setErr((e as Error).message),
     onSettled: invalidate,
   })
+  const evidenceMutation = useMutation({
+    mutationFn: (criteria?: string[]) => specApi.collectEvidence(name, criteria, specId()),
+    onMutate: () => { lastSendAt.current = Date.now() },
+    onError: (e) => setErr((e as Error).message),
+    onSettled: invalidate,
+  })
+  const collectEvidence = (criteria?: string[]) => evidenceMutation.mutate(criteria)
   const titleMutation = useMutation({
     mutationFn: (title: string) => specApi.setTitle(name, title, specId()),
     onError: (e) => setErr((e as Error).message),
@@ -881,6 +888,8 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
                   composer={docComposer}
                   runTask={runTask}
                   pendingTaskIndex={pendingTask}
+                  collectEvidence={collectEvidence}
+                  collectingEvidence={evidenceMutation.isPending}
                 />
               )}
             </div>
@@ -976,6 +985,8 @@ export default function SpecDetail({ name, setErr, onDeleted, onDuplicated }: Sp
                 composer={docComposer}
                 runTask={runTask}
                 pendingTaskIndex={pendingTask}
+                collectEvidence={collectEvidence}
+                collectingEvidence={evidenceMutation.isPending}
               />
             </div>
           </div>

@@ -197,6 +197,31 @@
           "plan_your_next_feature_with_a_spec": "스펙으로 다음 기능을 계획하세요",
           "resize_spec_list": "스펙 목록 크기 조절",
           "start_your_first_spec": "첫 스펙 시작"
+        },
+        "evidence": {
+          "title": "Requirement evidence",
+          "verified_of_total": "{{verified}} of {{total}} criteria verified",
+          "collect": "Collect evidence",
+          "collecting": "Collecting…",
+          "collect_for": "Collect evidence for {{id}}",
+          "busy": "Wait for the agent to finish first",
+          "no_criteria": "No acceptance criteria found in requirements.md yet.",
+          "coverage": "Coverage {{before}} → {{after}}",
+          "tasks": "Tasks",
+          "tests": "Tests",
+          "validation": "Check",
+          "none": "none",
+          "stale": "Criterion changed since this evidence was recorded",
+          "unknown_refs": "Tasks reference criteria that do not exist: {{ids}}",
+          "untraced": "{{n}} tasks reference no requirement",
+          "status_verified": "Verified",
+          "status_failing": "Failing",
+          "status_stale": "Stale",
+          "status_in_progress": "In progress",
+          "status_todo": "To do",
+          "status_unplanned": "No task",
+          "evidence": "Evidence",
+          "document": "requirements.md"
         }
       },
       "manifest": {

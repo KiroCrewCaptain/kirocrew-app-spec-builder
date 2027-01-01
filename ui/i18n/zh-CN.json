@@ -197,6 +197,31 @@
           "plan_your_next_feature_with_a_spec": "用 spec 规划你的下一个功能",
           "resize_spec_list": "调整 spec 列表大小",
           "start_your_first_spec": "创建你的第一个 spec"
+        },
+        "evidence": {
+          "title": "需求证据",
+          "verified_of_total": "{{total}} 条验收标准中 {{verified}} 条已验证",
+          "collect": "收集证据",
+          "collecting": "收集中…",
+          "collect_for": "为 {{id}} 收集证据",
+          "busy": "请等 agent 完成当前回合",
+          "no_criteria": "requirements.md 里还没有验收标准。",
+          "coverage": "覆盖率 {{before}} → {{after}}",
+          "tasks": "任务",
+          "tests": "测试",
+          "validation": "检查",
+          "none": "无",
+          "stale": "记录证据后，这条标准已修改",
+          "unknown_refs": "任务引用了不存在的标准：{{ids}}",
+          "untraced": "{{n}} 个任务没有关联需求",
+          "status_verified": "已验证",
+          "status_failing": "失败",
+          "status_stale": "已过期",
+          "status_in_progress": "进行中",
+          "status_todo": "待办",
+          "status_unplanned": "无任务",
+          "evidence": "证据",
+          "document": "requirements.md"
         }
       },
       "manifest": {

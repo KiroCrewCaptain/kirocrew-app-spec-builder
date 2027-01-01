@@ -936,6 +936,7 @@ class TestRegisterRoutes:
             # run ONE task from tasks.md, and rename/archive/duplicate the spec.
             ("POST", f"{base}/specs/{{name}}/approve"),
             ("POST", f"{base}/specs/{{name}}/task"),
+            ("POST", f"{base}/specs/{{name}}/evidence"),
             ("POST", f"{base}/specs/{{name}}/title"),
             ("POST", f"{base}/specs/{{name}}/archive"),
             ("POST", f"{base}/specs/{{name}}/duplicate"),

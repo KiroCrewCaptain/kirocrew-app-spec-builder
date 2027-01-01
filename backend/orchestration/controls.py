@@ -8,11 +8,22 @@ writes (approval and running a task) serialize on the directory turn lock.
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import shutil
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 from aiohttp import web
 
+from ..evidence import (
+    EVIDENCE_FILE,
+    evidence_prompt,
+    parse_criteria,
+    parse_task_refs,
+    task_evidence_suffix,
+)
 from ..parsers import (
     _APPROVABLE_PHASES,
     _MAX_FIELD,
@@ -34,6 +45,8 @@ from ..runtime import _dispatch_turn, _ensure_worker_slot, _live_slot
 from .execution_state import _effective_status
 from .request_identity import _STALE_CLIENT_ERROR, _pinned_entry, _read_json, _require_auth
 from .turn_guard import _agent_is_writing, _turn_lock
+
+_CRITERION_ID_RE = re.compile(r"^\d+\.\d+\Z")
 
 
 async def _handle_approve(request: web.Request) -> web.Response:
@@ -201,6 +214,41 @@ async def _handle_run_task(request: web.Request) -> web.Response:
     task, task_error = await asyncio.to_thread(_task_snapshot)
     if task_error:
         return _task_conflict(task_error)
+
+    def _prompt(final_fresh: dict, task: dict) -> str:
+        return _task_prompt(
+            name,
+            spec_dir,
+            str(final_fresh.get("working_dir", "")),
+            task["text"],
+            task["index"],
+        ) + task_evidence_suffix(str(spec_dir), _task_refs(spec_dir, task["index"]))
+
+    refused = await _dispatch_single_turn(
+        request, name, fresh, spec_dir, _task_snapshot, _task_conflict, _prompt
+    )
+    if refused is not None:
+        return refused
+    _audit("spec_task_run", f"{name}#{raw_index}")
+    return web.json_response({"ok": True, "index": raw_index})
+
+
+async def _dispatch_single_turn(
+    request: web.Request,
+    name: str,
+    fresh: dict,
+    spec_dir: Path,
+    final_check: Callable[[], tuple[Any, str]],
+    conflict: Callable[[str], web.Response],
+    make_prompt: Callable[[dict, Any], str],
+) -> web.Response | None:
+    """Dispatch ONE scoped agent turn under the spec's turn lock, or a refusal.
+
+    Shared by a single-task run and an evidence pass. ``final_check`` runs off the
+    loop after the last awaited reread and returns ``(payload, error_code)``; a code
+    is answered with ``conflict(code)``, a payload goes to ``make_prompt``.
+    """
+    state = request.app.get("state")
     # Hold the same per-spec lock that Execute uses to claim execution and Delete
     # uses to reserve teardown BEFORE materializing the worker slot. If Delete
     # captured "no slot" while _ensure_worker_slot awaited and this request then
@@ -277,10 +325,9 @@ async def _handle_run_task(request: web.Request) -> web.Response:
         # to dispatch. Execute and Delete cannot cross this final awaited reread,
         # and _dispatch_turn publishes slot.task synchronously before the lock is
         # released.
-        task, task_error = await asyncio.to_thread(_task_snapshot)
-        if task_error:
-            return _task_conflict(task_error)
-        assert task is not None
+        payload, error_code = await asyncio.to_thread(final_check)
+        if error_code:
+            return conflict(error_code)
         if _agent_is_writing(request, name):
             return web.json_response(
                 {
@@ -289,19 +336,80 @@ async def _handle_run_task(request: web.Request) -> web.Response:
                 },
                 status=409,
             )
-        _dispatch_turn(
-            state,
-            slot,
-            _task_prompt(
-                name,
-                spec_dir,
-                str(final_fresh.get("working_dir", "")),
-                task["text"],
-                task["index"],
-            ),
+        _dispatch_turn(state, slot, make_prompt(final_fresh, payload))
+    return None
+
+
+def _task_refs(spec_dir: Path, index: int) -> list[str]:
+    tasks = parse_task_refs(_read_spec_text(spec_dir, "tasks.md") or "")
+    return tasks[index]["refs"] if index < len(tasks) else []
+
+
+def _test_gen_command() -> str | None:
+    """The test generation CLI the evidence pass tells the agent to run, if any."""
+    configured = os.environ.get("SPEC_BUILDER_TEST_GEN", "").strip()
+    if configured:
+        return configured
+    return "kiro-test-gen" if shutil.which("kiro-test-gen") else None
+
+
+async def _handle_collect_evidence(request: web.Request) -> web.Response:
+    """Run one evidence pass: tests and a validation verdict per criterion.
+
+    The agent writes the results to ``.spec-evidence.json``; the detail endpoint
+    joins them with the task state derived from ``tasks.md``.
+    """
+    if denied := _require_auth(request):
+        return denied
+    name = request.match_info["name"]
+    body = await _read_json(request)
+    if isinstance(body, web.Response):
+        return body
+    only = body.get("criteria")
+    if only is not None and (
+        not isinstance(only, list)
+        or len(only) > 200
+        or not all(isinstance(c, str) and _CRITERION_ID_RE.match(c) for c in only)
+    ):
+        return web.json_response(
+            {"code": "invalid_criteria", "error": "criteria must be a list of ids like 1.2"},
+            status=400,
         )
-    _audit("spec_task_run", f"{name}#{raw_index}")
-    return web.json_response({"ok": True, "index": raw_index})
+    fresh = await _pinned_entry(request, name, body)
+    if isinstance(fresh, web.Response):
+        return fresh
+    spec_dir = Path(str(fresh.get("spec_dir", "")))
+
+    def _criteria_snapshot() -> tuple[None, str]:
+        text = _read_spec_text(spec_dir, "requirements.md") or ""
+        return None, ("" if parse_criteria(text) else "no_criteria")
+
+    def _no_criteria(_code: str) -> web.Response:
+        return web.json_response(
+            {
+                "code": "no_criteria",
+                "error": "requirements.md has no acceptance criteria to collect evidence for",
+            },
+            status=409,
+        )
+
+    _payload, error_code = await asyncio.to_thread(_criteria_snapshot)
+    if error_code:
+        return _no_criteria(error_code)
+    test_gen = _test_gen_command()
+
+    def _prompt(final_fresh: dict, _payload: None) -> str:
+        return evidence_prompt(
+            name, str(spec_dir), str(final_fresh.get("working_dir", "")), test_gen, only
+        )
+
+    refused = await _dispatch_single_turn(
+        request, name, fresh, spec_dir, _criteria_snapshot, _no_criteria, _prompt
+    )
+    if refused is not None:
+        return refused
+    _audit("spec_evidence_run", f"{name}:{EVIDENCE_FILE}")
+    return web.json_response({"ok": True, "test_gen": bool(test_gen)})
 
 
 async def _handle_title(request: web.Request) -> web.Response:

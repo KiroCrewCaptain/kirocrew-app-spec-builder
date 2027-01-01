@@ -24,9 +24,11 @@ from .decisions import (
     _decision_entries,
     _read_decisions,
 )
+from .evidence import EVIDENCE_FILE, build_evidence
 from .orchestration.controls import (  # noqa: F401 -- route entry points re-exported
     _handle_approve,
     _handle_archive,
+    _handle_collect_evidence,
     _handle_run_task,
     _handle_title,
 )
@@ -123,6 +125,18 @@ def _collect_spec_documents(spec_dir: Path) -> tuple[str, dict, dict | None, dic
         store, _usable = _read_decisions()
         recorded = _decision_entries(store, str(spec_dir))
     state = _apply_recorded_answers(state, recorded)
+    ledger: Any = None
+    ledger_text = _read_spec_text(spec_dir, EVIDENCE_FILE)
+    if ledger_text is not None:
+        try:
+            ledger = json.loads(ledger_text)
+        except json.JSONDecodeError:
+            ledger = None
+    evidence = build_evidence(
+        _read_spec_text(spec_dir, "requirements.md") or "",
+        _read_spec_text(spec_dir, "tasks.md") or "",
+        ledger,
+    )
     # The task list is parsed from the SAME raw tasks.md text already read for the
     # document response. _parse_tasks redacts only the label it returns, preserving
     # the raw identity hash without adding another filesystem read to each poll.
@@ -130,6 +144,7 @@ def _collect_spec_documents(spec_dir: Path) -> tuple[str, dict, dict | None, dic
         "docs": docs,
         "tasks": tasks,
         "task_progress": {"done": sum(1 for t in tasks if t["done"]), "total": len(tasks)},
+        "evidence": evidence,
         # GET stays read-only. The SPA uses this bit to request recovery through
         # the CSRF-protected POST endpoint instead of letting a detail poll start
         # an agent turn.
@@ -490,6 +505,9 @@ async def _handle_get(request: web.Request) -> web.Response:
             # CLI also read.
             "tasks": doc_meta["tasks"],
             "task_progress": doc_meta["task_progress"],
+            # Per-criterion evidence: task execution from tasks.md, tests and the
+            # validation verdict from the agent-written .spec-evidence.json.
+            "evidence": doc_meta["evidence"],
             "decision_recovery_pending": doc_meta["decision_recovery_pending"],
             # A recorded human review per phase, stale when the document moved
             # after sign-off.

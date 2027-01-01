@@ -199,6 +199,31 @@
           "plan_your_next_feature_with_a_spec": "spec দিয়ে আপনার পরবর্তী ফিচারের পরিকল্পনা করুন",
           "resize_spec_list": "spec তালিকার আকার বদলান",
           "start_your_first_spec": "আপনার প্রথম spec তৈরি করুন"
+        },
+        "evidence": {
+          "title": "Requirement evidence",
+          "verified_of_total": "{{verified}} of {{total}} criteria verified",
+          "collect": "Collect evidence",
+          "collecting": "Collecting…",
+          "collect_for": "Collect evidence for {{id}}",
+          "busy": "Wait for the agent to finish first",
+          "no_criteria": "No acceptance criteria found in requirements.md yet.",
+          "coverage": "Coverage {{before}} → {{after}}",
+          "tasks": "Tasks",
+          "tests": "Tests",
+          "validation": "Check",
+          "none": "none",
+          "stale": "Criterion changed since this evidence was recorded",
+          "unknown_refs": "Tasks reference criteria that do not exist: {{ids}}",
+          "untraced": "{{n}} tasks reference no requirement",
+          "status_verified": "Verified",
+          "status_failing": "Failing",
+          "status_stale": "Stale",
+          "status_in_progress": "In progress",
+          "status_todo": "To do",
+          "status_unplanned": "No task",
+          "evidence": "Evidence",
+          "document": "requirements.md"
         }
       },
       "manifest": {
