@@ -506,8 +506,8 @@ async def _halt_execution(
 def _exec_prompt(name: str, spec_dir: Path, working_dir: str) -> str:
     return (
         f"{_EXECUTION_HANDOFF_PREFIX}{name}'. The plan is approved. Read "
-        f"{spec_dir / 'tasks.md'} and work through each unchecked task IN ORDER, "
-        f"operating inside {working_dir} (your shell already starts there — no cd needed). After each task: "
+        f"`{spec_dir / 'tasks.md'}` and work through each unchecked task IN ORDER, "
+        f"operating inside `{working_dir}` (your shell already starts there — no cd needed). After each task: "
         f"mark its checkbox [x] in tasks.md, run the relevant build/tests to verify, "
         f"then continue. Stop when all tasks are checked or you hit a blocker that needs "
         f"me, and summarize what was done and what remains."
